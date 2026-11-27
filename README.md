@@ -1,6 +1,6 @@
 # Trailer Resolver
 
-A Vetro Shard that runs a self-only local HTTP resolver (`http://127.0.0.1:8102` on Tizen 8 and older, or self-only LAN mode on port `8102` for Tizen 9+) for ad-free direct trailer streams (MPEG-DASH, HLS, and progressive MP4) with WebVTT captions, paired with [NuvioTVSmart (`build/samsung-vetro`)](https://github.com/swiezaczek/NuvioTVSmart/tree/build/samsung-vetro).
+A Vetro Shard that runs a self-only local HTTP resolver (`http://127.0.0.1:8102` on Tizen 8 and older, or self-only LAN mode on port `8102` for Tizen 9+) for ad-free direct trailer streams (MPEG-DASH, HLS, and progressive MP4) with WebVTT captions, paired with [NuvioTVSmart (`build/samsung-vetro`)](https://github.com/swiezaczek/NuvioTVSmart-by-Swiezaczek/tree/build/samsung-vetro).
 
 ## What it does
 
@@ -57,7 +57,7 @@ None (`permissions: []`). This Shard does not request `exec` and runs zero root 
    This produces `dist/trailer-resolver-0.1.0.vplugin` and validates it against Vetro's `checkBundle`.
 2. In the Vetro dashboard, open **Vetro Shards -> Install from a file or develop a Shard**.
 3. Enable **Developer mode**, select `dist/trailer-resolver-0.1.0.vplugin`, and confirm.
-4. Switch **Trailer Resolver** on. Its **Trailers** tab appears in the dashboard while running, and [NuvioTVSmart (`build/samsung-vetro`)](https://github.com/swiezaczek/NuvioTVSmart/tree/build/samsung-vetro) automatically discovers the local resolver (`127.0.0.1:8102` on Tizen 8 and older, or dynamic TV LAN IP port `8102` via `webapis.network.getIp()` on Tizen 9+).
+4. Switch **Trailer Resolver** on. Its **Trailers** tab appears in the dashboard while running, and [NuvioTVSmart (`build/samsung-vetro`)](https://github.com/swiezaczek/NuvioTVSmart-by-Swiezaczek/tree/build/samsung-vetro) automatically discovers the local resolver (`127.0.0.1:8102` on Tizen 8 and older, or dynamic TV LAN IP port `8102` via `webapis.network.getIp()` on Tizen 9+).
 
 ### From a signed Catalog (if published)
 
