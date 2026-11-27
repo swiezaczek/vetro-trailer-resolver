@@ -1,0 +1,15 @@
+{
+  "id": "trailer-resolver",
+  "name": "Trailer Resolver",
+  "version": "0.1.0",
+  "apiVersion": 1,
+  "permissions": [],
+  "main": "index.js",
+  "description": "Local loopback resolver for ad-free direct trailer streams (DASH/HLS/MP4 + WebVTT).",
+  "ui": {
+    "label": "Trailers"
+  },
+  "controlCenter": {
+    "label": "Trailers"
+  }
+}
