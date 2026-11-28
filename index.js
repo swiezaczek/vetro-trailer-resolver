@@ -7,7 +7,7 @@ var extractorLib = require('./extractor.js');
 var proxyLib = require('./proxy.js');
 
 var DEFAULT_PORT = 8102;
-var VERSION = '0.1.1';
+var VERSION = '0.1.2';
 var MAX_BODY = 2048;
 
 var PAGE = '<!doctype html><meta charset="utf-8"><meta name="color-scheme" content="light dark">' +

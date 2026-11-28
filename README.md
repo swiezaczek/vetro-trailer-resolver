@@ -51,9 +51,9 @@ None (`permissions: []`). This Shard does not request `exec` and runs zero root 
    node pack.cjs
    node test.cjs
    ```
-   This produces `dist/trailer-resolver-0.1.1.vplugin` and validates it against Vetro's `checkBundle`.
+   This produces `dist/trailer-resolver-0.1.2.vplugin` and validates it against Vetro's `checkBundle`.
 2. In the Vetro dashboard, open **Vetro Shards -> Install from a file or develop a Shard**.
-3. Enable **Developer mode**, select `dist/trailer-resolver-0.1.1.vplugin`, and confirm.
+3. Enable **Developer mode**, select `dist/trailer-resolver-0.1.2.vplugin`, and confirm.
 4. Switch **Trailer Resolver** on. Its **Trailers** tab appears in the dashboard while running, and [NuvioTVSmart (`build/samsung-vetro`)](https://github.com/swiezaczek/NuvioTVSmart-by-Swiezaczek/tree/build/samsung-vetro) automatically discovers the local resolver (`127.0.0.1:8102` on Tizen 8 and older, or dynamic TV LAN IP port `8102` via `webapis.network.getIp()` on Tizen 9+).
 
 ### From a signed Catalog (if published)

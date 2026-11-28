@@ -12,11 +12,15 @@ var API_KEY_RE = /"INNERTUBE_API_KEY":"([^"]+)"/;
 var VISITOR_DATA_RE = /"VISITOR_DATA":"([^"]+)"/;
 var CODECS_RE = /codecs="([^"]+)"/i;
 var QUALITY_RE = /(\d{2,4})p/;
+var BOT_CHECK_RE = /\bbot\b/i;
+var AGE_CHECK_RE = /\bage\b/i;
 
 var FALLBACK_API_KEY = 'AIzaSyAO_FJ2SlqU8Q4STEHLGCilw_Y9_11qcW8';
 var SOCS_COOKIE = 'SOCS=CAISNQgDEitib3FfaWRlbnRpdHlmcm9udGVuZHVpc2VydmVyXzIwMjMwODI5LjA3X3AxGgJlbiACGgYIgJnPpwY';
 var WATCH_UA = 'Mozilla/5.0 (Linux; Android 12; Android TV) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/133.0.0.0 Safari/537.36';
-var KOTLIN_SOURCE_URL = 'https://raw.githubusercontent.com/NuvioMedia/NuvioTV/main/app/src/main/java/com/nuvio/tv/data/trailer/InAppYouTubeExtractor.kt';
+var PREWARM_VIDEO_ID = 'dQw4w9WgXcQ';
+var PREFERRED_SEPARATE_CLIENT = 'visionos';
+var KOTLIN_SOURCE_URL = 'https://raw.githubusercontent.com/NuvioMedia/NuvioTV/dev/app/src/main/java/com/nuvio/tv/data/trailer/InAppYouTubeExtractor.kt';
 
 var CONFIG_TTL_MS = 3 * 60 * 60 * 1000;
 var FALLBACK_CONFIG_TTL_MS = 10 * 60 * 1000;
@@ -26,8 +30,9 @@ var CACHE_MAX_TTL_MS = 2 * 60 * 60 * 1000;
 var CACHE_DEFAULT_TTL_MS = 30 * 60 * 1000;
 var CACHE_EXPIRE_SAFETY_MS = 10 * 60 * 1000;
 var REQUEST_TIMEOUT_MS = 15 * 1000;
+var PROBE_TIMEOUT_MS = 2 * 1000;
 var MAX_REDIRECTS = 5;
-var BACKOFF_MS = [2 * 60 * 1000, 5 * 60 * 1000, 15 * 60 * 1000];
+var BACKOFF_MS = [60 * 1000, 2 * 60 * 1000, 4 * 60 * 1000, 8 * 60 * 1000, 15 * 60 * 1000];
 
 var DEFAULT_CLIENTS = [
     {
@@ -48,23 +53,6 @@ var DEFAULT_CLIENTS = [
         priority: 0
     },
     {
-        key: 'ios',
-        id: '5',
-        version: '20.10.1',
-        userAgent: 'com.google.ios.youtube/20.10.1 (iPhone16,2; U; CPU iOS 17_4 like Mac OS X)',
-        context: {
-            clientName: 'IOS',
-            clientVersion: '20.10.1',
-            deviceModel: 'iPhone16,2',
-            osName: 'iPhone',
-            osVersion: '17.4.0.21E219',
-            platform: 'MOBILE',
-            hl: 'en',
-            gl: 'US'
-        },
-        priority: 1
-    },
-    {
         key: 'android',
         id: '3',
         version: '20.10.35',
@@ -76,6 +64,23 @@ var DEFAULT_CLIENTS = [
             osVersion: '14',
             platform: 'MOBILE',
             androidSdkVersion: 34,
+            hl: 'en',
+            gl: 'US'
+        },
+        priority: 1
+    },
+    {
+        key: 'ios',
+        id: '5',
+        version: '20.10.1',
+        userAgent: 'com.google.ios.youtube/20.10.1 (iPhone16,2; U; CPU iOS 17_4 like Mac OS X)',
+        context: {
+            clientName: 'IOS',
+            clientVersion: '20.10.1',
+            deviceModel: 'iPhone16,2',
+            osName: 'iPhone',
+            osVersion: '17.4.0.21E219',
+            platform: 'MOBILE',
             hl: 'en',
             gl: 'US'
         },
@@ -429,69 +434,183 @@ function hasValidRange(r) {
     return isFinite(s) && isFinite(e) && s >= 0 && e >= s;
 }
 
-function selectAdaptivePair(adaptiveFormats, maxHeight) {
-    if (!Array.isArray(adaptiveFormats) || !adaptiveFormats.length) return null;
-    var capHeight = typeof maxHeight === 'number' && maxHeight > 0 ? maxHeight : 1080;
-    var bestVideo = null;
-    var bestAudio = null;
+function hasNParam(rawUrl) {
+    if (typeof rawUrl !== 'string' || !rawUrl) return false;
+    try {
+        var parsed = urlLib.parse(rawUrl, true);
+        return Boolean(parsed && parsed.query && typeof parsed.query.n === 'string' && parsed.query.n.length > 0);
+    } catch (e) {
+        return false;
+    }
+}
+
+function isHdrFormat(f) {
+    if (!f || typeof f !== 'object') return false;
+    var transfer = f.colorInfo && f.colorInfo.transferCharacteristics ? String(f.colorInfo.transferCharacteristics) : '';
+    if (transfer.indexOf('SMPTEST2084') >= 0 || transfer.indexOf('ARIB_STD_B67') >= 0) return true;
+    var q = typeof f.qualityLabel === 'string' ? f.qualityLabel.toUpperCase() : '';
+    return q.indexOf('HDR') >= 0;
+}
+
+function videoCodecRank(mime, codecs) {
+    var m = String(mime || '').toLowerCase();
+    var c = String(codecs || '').toLowerCase();
+    if (m.indexOf('video/mp4') === 0) {
+        if (c.indexOf('avc1') >= 0) return 0;
+        if (c.indexOf('hev1') >= 0 || c.indexOf('hvc1') >= 0) return 1;
+        if (c.indexOf('av01') >= 0) return 4;
+        return 2;
+    }
+    if (m.indexOf('video/webm') === 0) {
+        if (c.indexOf('vp9') >= 0 || c.indexOf('vp09') >= 0 || c.indexOf('vp8') >= 0) return 3;
+        return 4;
+    }
+    return 5;
+}
+
+function audioCodecRank(mime, codecs, itagNum) {
+    var m = String(mime || '').toLowerCase();
+    var c = String(codecs || '').toLowerCase();
+    if (m.indexOf('audio/mp4') === 0) {
+        if (!c || c.indexOf('mp4a') >= 0) {
+            if (itagNum === 140) return 0;
+            if (itagNum === 139) return 1;
+            return 2;
+        }
+        return 3;
+    }
+    return 4;
+}
+
+function compareVideoCandidates(a, b) {
+    if (a._codecRank !== b._codecRank) return a._codecRank - b._codecRank;
+    var aHasN = a._hasN ? 1 : 0;
+    var bHasN = b._hasN ? 1 : 0;
+    if (aHasN !== bHasN) return aHasN - bHasN;
+    if (b.height !== a.height) return b.height - a.height;
+    if (b.fps !== a.fps) return b.fps - a.fps;
+    if (b.bitrate !== a.bitrate) return b.bitrate - a.bitrate;
+    return (a._priority || 0) - (b._priority || 0);
+}
+
+function compareAudioCandidates(a, b, preferredClient) {
+    if (a._codecRank !== b._codecRank) return a._codecRank - b._codecRank;
+    var aHasN = a._hasN ? 1 : 0;
+    var bHasN = b._hasN ? 1 : 0;
+    if (aHasN !== bHasN) return aHasN - bHasN;
+    if (b.bitrate !== a.bitrate) return b.bitrate - a.bitrate;
+    if (preferredClient) {
+        var aMatch = a._client === preferredClient ? 0 : 1;
+        var bMatch = b._client === preferredClient ? 0 : 1;
+        if (aMatch !== bMatch) return aMatch - bMatch;
+    }
+    return (a._priority || 0) - (b._priority || 0);
+}
+
+function collectAdaptiveFormats(adaptiveFormats, clientInfo, videosOut, audiosOut) {
+    if (!Array.isArray(adaptiveFormats) || !adaptiveFormats.length) return;
+    var cKey = clientInfo ? clientInfo.key : '';
+    var cPrio = clientInfo && typeof clientInfo.priority === 'number' ? clientInfo.priority : 0;
+    var cUa = clientInfo ? clientInfo.userAgent : WATCH_UA;
 
     for (var i = 0; i < adaptiveFormats.length; i++) {
         var f = adaptiveFormats[i];
         if (!f || typeof f.url !== 'string' || !f.url) continue;
-        var mime = String(f.mimeType || '').toLowerCase();
         if (!hasValidRange(f.initRange) || !hasValidRange(f.indexRange)) continue;
+        var mime = String(f.mimeType || '').toLowerCase();
 
-        if (mime.indexOf('video/mp4') === 0) {
-            var codecs = extractCodecsString(f.mimeType).toLowerCase();
-            if (codecs.indexOf('avc1') < 0) continue;
+        if (mime.indexOf('video/') === 0) {
+            if (isHdrFormat(f)) continue;
+            var codecs = extractCodecsString(f.mimeType);
+            var rank = videoCodecRank(mime, codecs);
+            if (rank >= 4) continue;
             var h = parseHeight(f);
-            if (h <= 0 || h > capHeight) continue;
-            var bitrate = Number(f.bitrate) || 0;
-            var fps = Number(f.fps) || 0;
-            if (!bestVideo ||
-                h > bestVideo.height ||
-                (h === bestVideo.height && fps > bestVideo.fps) ||
-                (h === bestVideo.height && fps === bestVideo.fps && bitrate > bestVideo.bitrate)) {
-                bestVideo = {
-                    itag: String(f.itag || ''),
-                    url: f.url,
-                    mimeType: f.mimeType,
-                    codecs: extractCodecsString(f.mimeType),
-                    width: Number(f.width) || 0,
-                    height: h,
-                    fps: fps,
-                    bitrate: bitrate,
-                    initRange: { start: String(f.initRange.start), end: String(f.initRange.end) },
-                    indexRange: { start: String(f.indexRange.start), end: String(f.indexRange.end) }
-                };
-            }
-        } else if (mime.indexOf('audio/mp4') === 0) {
+            if (h <= 0) continue;
+            videosOut.push({
+                _codecRank: rank,
+                _hasN: hasNParam(f.url),
+                _client: cKey,
+                _priority: cPrio,
+                userAgent: cUa,
+                itag: String(f.itag || ''),
+                url: f.url,
+                mimeType: f.mimeType,
+                codecs: codecs,
+                width: Number(f.width) || 0,
+                height: h,
+                fps: Number(f.fps) || 0,
+                bitrate: Number(f.bitrate) || Number(f.averageBitrate) || 0,
+                initRange: { start: String(f.initRange.start), end: String(f.initRange.end) },
+                indexRange: { start: String(f.indexRange.start), end: String(f.indexRange.end) }
+            });
+        } else if (mime.indexOf('audio/') === 0) {
             if (f.audioTrack && f.audioTrack.audioIsDefault === false) continue;
+            var aCodecs = extractCodecsString(f.mimeType);
             var itagNum = Number(f.itag) || 0;
-            var aRank = itagNum === 140 ? 3 : (itagNum === 139 ? 2 : 1);
-            var aBitrate = Number(f.bitrate) || 0;
-            if (!bestAudio ||
-                aRank > bestAudio._rank ||
-                (aRank === bestAudio._rank && aBitrate > bestAudio.bitrate)) {
-                bestAudio = {
-                    _rank: aRank,
-                    itag: String(f.itag || ''),
-                    url: f.url,
-                    mimeType: f.mimeType,
-                    codecs: extractCodecsString(f.mimeType),
-                    bitrate: aBitrate,
-                    audioSampleRate: f.audioSampleRate ? String(f.audioSampleRate) : '',
-                    lang: f.audioTrack && f.audioTrack.id ? String(f.audioTrack.id).split('.')[0] : '',
-                    initRange: { start: String(f.initRange.start), end: String(f.initRange.end) },
-                    indexRange: { start: String(f.indexRange.start), end: String(f.indexRange.end) }
-                };
-            }
+            var aRank = audioCodecRank(mime, aCodecs, itagNum);
+            if (aRank >= 4) continue;
+            audiosOut.push({
+                _codecRank: aRank,
+                _hasN: hasNParam(f.url),
+                _client: cKey,
+                _priority: cPrio,
+                userAgent: cUa,
+                itag: String(f.itag || ''),
+                url: f.url,
+                mimeType: f.mimeType,
+                codecs: aCodecs,
+                bitrate: Number(f.bitrate) || Number(f.averageBitrate) || 0,
+                audioSampleRate: f.audioSampleRate ? String(f.audioSampleRate) : '',
+                lang: f.audioTrack && f.audioTrack.id ? String(f.audioTrack.id).split('.')[0] : '',
+                initRange: { start: String(f.initRange.start), end: String(f.initRange.end) },
+                indexRange: { start: String(f.indexRange.start), end: String(f.indexRange.end) }
+            });
         }
     }
+}
 
-    if (!bestVideo || !bestAudio) return null;
-    delete bestAudio._rank;
-    return { video: bestVideo, audio: bestAudio };
+function capVideoCandidates(videos, maxHeight) {
+    var capHeight = typeof maxHeight === 'number' && maxHeight > 0 ? maxHeight : 1080;
+    var maxWidth = Math.floor(capHeight * 16 / 9);
+    var within = [];
+    for (var i = 0; i < videos.length; i++) {
+        var v = videos[i];
+        if (v.height <= capHeight && (!v.width || v.width <= maxWidth)) {
+            within.push(v);
+        }
+    }
+    return within.length ? within : videos.slice();
+}
+
+function stripInternalCandidate(c) {
+    var out = clonePlain(c);
+    var keys = Object.keys(out);
+    for (var i = 0; i < keys.length; i++) {
+        if (keys[i].charAt(0) === '_') delete out[keys[i]];
+    }
+    return out;
+}
+
+function selectAdaptivePair(adaptiveFormats, maxHeight) {
+    if (!Array.isArray(adaptiveFormats) || !adaptiveFormats.length) return null;
+    var videos = [];
+    var audios = [];
+    collectAdaptiveFormats(adaptiveFormats, null, videos, audios);
+    if (!videos.length || !audios.length) return null;
+
+    var capped = capVideoCandidates(videos, maxHeight);
+    capped.sort(compareVideoCandidates);
+    var bestVideo = capped[0];
+
+    var audioCopy = audios.slice();
+    audioCopy.sort(function (a, b) {
+        return compareAudioCandidates(a, b, bestVideo._client);
+    });
+    var bestAudio = audioCopy[0];
+    return {
+        video: stripInternalCandidate(bestVideo),
+        audio: stripInternalCandidate(bestAudio)
+    };
 }
 
 function selectProgressiveMp4(formats, maxHeight) {
@@ -501,17 +620,30 @@ function selectProgressiveMp4(formats, maxHeight) {
     for (var i = 0; i < formats.length; i++) {
         var f = formats[i];
         if (!f || typeof f.url !== 'string' || !f.url) continue;
+        if (isHdrFormat(f)) continue;
         var mime = String(f.mimeType || '').toLowerCase();
         if (mime.indexOf('video/mp4') !== 0) continue;
+        var codecs = extractCodecsString(f.mimeType).toLowerCase();
+        var isAvc = (!codecs || codecs.indexOf('avc1') >= 0) ? 1 : 0;
+        var notHasN = hasNParam(f.url) ? 0 : 1;
         var h = parseHeight(f);
         var withinCap = h > 0 && h <= capHeight ? 1 : 0;
-        var bitrate = Number(f.bitrate) || 0;
+        var bitrate = Number(f.bitrate) || Number(f.averageBitrate) || 0;
+        var cPrio = typeof f._priority === 'number' ? f._priority : 0;
         if (!best ||
-            withinCap > best._withinCap ||
-            (withinCap === best._withinCap && h > best.height) ||
-            (withinCap === best._withinCap && h === best.height && bitrate > best.bitrate)) {
+            isAvc > best._isAvc ||
+            (isAvc === best._isAvc && notHasN > best._notHasN) ||
+            (isAvc === best._isAvc && notHasN === best._notHasN && withinCap > best._withinCap) ||
+            (isAvc === best._isAvc && notHasN === best._notHasN && withinCap === best._withinCap && h > best.height) ||
+            (isAvc === best._isAvc && notHasN === best._notHasN && withinCap === best._withinCap && h === best.height && bitrate > best.bitrate) ||
+            (isAvc === best._isAvc && notHasN === best._notHasN && withinCap === best._withinCap && h === best.height && bitrate === best.bitrate && cPrio < best._priority)) {
             best = {
+                _isAvc: isAvc,
+                _notHasN: notHasN,
                 _withinCap: withinCap,
+                _priority: cPrio,
+                _client: f._client || '',
+                userAgent: f.userAgent || '',
                 itag: String(f.itag || ''),
                 url: f.url,
                 mimeType: f.mimeType,
@@ -522,8 +654,7 @@ function selectProgressiveMp4(formats, maxHeight) {
         }
     }
     if (!best) return null;
-    delete best._withinCap;
-    return best;
+    return stripInternalCandidate(best);
 }
 
 function extractCaptions(playerJson) {
@@ -611,9 +742,19 @@ function httpRequest(opts, bodyStr, cb) {
                 method: status === 303 ? 'GET' : (opts.method || 'GET'),
                 headers: clonePlain(opts.headers || {}),
                 redirectsLeft: redirectsLeft - 1,
-                timeoutMs: opts.timeoutMs
+                timeoutMs: opts.timeoutMs,
+                probeOnly: !!opts.probeOnly
             };
             httpRequest(nextOpts, status === 303 ? null : bodyStr, finish);
+            return;
+        }
+        if (opts.probeOnly) {
+            try { res.destroy(); } catch (e) { /* ignore */ }
+            finish(null, {
+                status: status,
+                headers: res.headers || {},
+                body: ''
+            });
             return;
         }
         var chunks = [];
@@ -650,6 +791,37 @@ function httpRequest(opts, bodyStr, cb) {
     req.end();
 }
 
+function buildCdnProbeCandidates(rawUrl) {
+    if (typeof rawUrl !== 'string' || rawUrl.indexOf('googlevideo.com') < 0) return null;
+    var parsed;
+    try {
+        parsed = urlLib.parse(rawUrl, true);
+    } catch (e) {
+        return null;
+    }
+    if (!parsed || !parsed.host || !parsed.query || typeof parsed.query.mn !== 'string') return null;
+    var rawServers = parsed.query.mn.split(',');
+    var servers = [];
+    for (var i = 0; i < rawServers.length; i++) {
+        var s = rawServers[i].replace(/^\s+|\s+$/g, '');
+        if (s) servers.push(s);
+    }
+    if (servers.length < 2) return null;
+
+    var candidates = [rawUrl];
+    var seen = Object.create(null);
+    seen[parsed.host] = true;
+    for (var j = 0; j < servers.length; j++) {
+        var altHost = parsed.host
+            .replace(/^rr\d+---/, 'rr' + (j + 1) + '---')
+            .replace(/sn-[a-z0-9]+-[a-z0-9]+/, servers[j]);
+        if (!altHost || seen[altHost]) continue;
+        seen[altHost] = true;
+        candidates.push(rawUrl.replace(parsed.host, altHost));
+    }
+    return candidates;
+}
+
 function createExtractor(opts) {
     opts = opts || {};
     var nowFn = typeof opts.now === 'function' ? opts.now : function () { return Date.now(); };
@@ -663,7 +835,6 @@ function createExtractor(opts) {
     var cachedWatchConfig = null;
     var watchConfigInFlight = null;
 
-    var consecutiveFailures = 0;
     var backoffIdx = 0;
     var blockedUntil = 0;
 
@@ -727,12 +898,17 @@ function createExtractor(opts) {
         });
     }
 
+    function prewarmWatchConfig() {
+        return fetchWatchConfig(PREWARM_VIDEO_ID, false);
+    }
+
     function startBackgroundSync() {
         loadPersistedClients();
         if (opts.disableBackgroundSync) return;
         if (!lastProfileSyncAt || (nowFn() - lastProfileSyncAt) >= PROFILE_SYNC_INTERVAL_MS) {
             syncProfiles(function () {});
         }
+        prewarmWatchConfig();
         if (syncTimer) clearInterval(syncTimer);
         syncTimer = setInterval(function () {
             syncProfiles(function () {});
@@ -759,21 +935,8 @@ function createExtractor(opts) {
     }
 
     function recordSuccess() {
-        consecutiveFailures = 0;
         backoffIdx = 0;
         blockedUntil = 0;
-    }
-
-    function recordFailure(is429) {
-        if (is429) {
-            tripRateLimit('HTTP 429');
-            return;
-        }
-        consecutiveFailures++;
-        if (consecutiveFailures >= 3) {
-            consecutiveFailures = 0;
-            tripRateLimit('3 consecutive failures');
-        }
     }
 
     function getOrderedClients() {
@@ -796,8 +959,9 @@ function createExtractor(opts) {
         }
         if (watchConfigInFlight) return watchConfigInFlight;
 
-        watchConfigInFlight = new Promise(function (resolve) {
-            var watchUrl = 'https://www.youtube.com/watch?v=' + encodeURIComponent(ytId) + '&hl=en';
+        var settled = false;
+        var p = new Promise(function (resolve) {
+            var watchUrl = 'https://www.youtube.com/watch?v=' + encodeURIComponent(ytId || PREWARM_VIDEO_ID) + '&hl=en';
             httpFn({
                 url: watchUrl,
                 method: 'GET',
@@ -808,17 +972,17 @@ function createExtractor(opts) {
                 },
                 timeoutMs: REQUEST_TIMEOUT_MS
             }, null, function (err, res) {
+                settled = true;
                 watchConfigInFlight = null;
                 var currentNow = nowFn();
                 if (!err && res && res.status === 429) {
-                    cachedWatchConfig = {
+                    resolve({
                         apiKey: FALLBACK_API_KEY,
                         visitorData: null,
                         fetchedAt: currentNow,
                         ttlMs: FALLBACK_CONFIG_TTL_MS,
                         rateLimited: true
-                    };
-                    resolve(cachedWatchConfig);
+                    });
                     return;
                 }
                 if (!err && res && res.status === 200 && res.body) {
@@ -835,6 +999,12 @@ function createExtractor(opts) {
                         return;
                     }
                 }
+                if (cachedWatchConfig && cachedWatchConfig.visitorData) {
+                    cachedWatchConfig.fetchedAt = currentNow;
+                    cachedWatchConfig.ttlMs = FALLBACK_CONFIG_TTL_MS;
+                    resolve(cachedWatchConfig);
+                    return;
+                }
                 cachedWatchConfig = {
                     apiKey: FALLBACK_API_KEY,
                     visitorData: null,
@@ -844,7 +1014,8 @@ function createExtractor(opts) {
                 resolve(cachedWatchConfig);
             });
         });
-        return watchConfigInFlight;
+        if (!settled) watchConfigInFlight = p;
+        return p;
     }
 
     function callPlayerClient(ytId, client, watchCfg) {
@@ -887,25 +1058,39 @@ function createExtractor(opts) {
                 timeoutMs: REQUEST_TIMEOUT_MS
             }, JSON.stringify(payload), function (err, res) {
                 if (err) {
-                    resolve({ ok: false, reason: 'network_error', error: err.message });
+                    resolve({ ok: false, retryable: true, reason: 'network_error', error: err.message });
                     return;
                 }
                 if (res.status === 429) {
-                    resolve({ ok: false, rateLimited: true, reason: 'rate_limited', error: 'HTTP 429' });
+                    resolve({ ok: false, rateLimited: true, retryable: true, reason: 'rate_limited', error: 'HTTP 429' });
                     return;
                 }
                 if (res.status < 200 || res.status >= 300) {
-                    resolve({ ok: false, reason: 'http_' + res.status, error: 'HTTP ' + res.status });
+                    resolve({
+                        ok: false,
+                        retryable: res.status >= 500,
+                        reason: 'http_' + res.status,
+                        error: 'HTTP ' + res.status
+                    });
                     return;
                 }
                 var data;
                 try { data = JSON.parse(res.body); }
-                catch (e) { resolve({ ok: false, reason: 'invalid_json', error: 'Invalid player JSON' }); return; }
+                catch (e) { resolve({ ok: false, retryable: true, reason: 'invalid_json', error: 'Invalid player JSON' }); return; }
 
                 var ps = data && data.playabilityStatus;
                 var status = ps && ps.status ? String(ps.status) : '';
                 if (status === 'LOGIN_REQUIRED') {
-                    resolve({ ok: false, loginRequired: true, reason: 'LOGIN_REQUIRED', error: ps.reason || 'LOGIN_REQUIRED' });
+                    var lrReason = ps.reason ? String(ps.reason) : 'LOGIN_REQUIRED';
+                    if (BOT_CHECK_RE.test(lrReason)) {
+                        resolve({ ok: false, botCheck: true, reason: 'LOGIN_REQUIRED', error: lrReason });
+                        return;
+                    }
+                    if (AGE_CHECK_RE.test(lrReason)) {
+                        resolve({ ok: false, ageCheck: true, reason: 'LOGIN_REQUIRED', error: lrReason });
+                        return;
+                    }
+                    resolve({ ok: false, loginRequired: true, reason: 'LOGIN_REQUIRED', error: lrReason });
                     return;
                 }
                 if (status && status !== 'OK') {
@@ -917,55 +1102,233 @@ function createExtractor(opts) {
         });
     }
 
-    function pickBestPlayback(ytId, client, playerJson, maxHeight) {
-        var sd = playerJson && playerJson.streamingData;
-        if (!sd) return null;
-        var durationSec = Number(playerJson.videoDetails && playerJson.videoDetails.lengthSeconds) || 0;
-        var captions = extractCaptions(playerJson);
+    function resolveReachableUrl(rawUrl, userAgent, probeMemo) {
+        if (probeMemo && Object.prototype.hasOwnProperty.call(probeMemo, rawUrl)) {
+            return probeMemo[rawUrl];
+        }
+        var candidates = buildCdnProbeCandidates(rawUrl);
+        if (!candidates) {
+            return Promise.resolve(rawUrl);
+        }
 
-        var adaptive = selectAdaptivePair(sd.adaptiveFormats, maxHeight);
-        if (adaptive) {
-            return {
-                ok: true,
-                ytId: ytId,
-                client: client.key,
-                userAgent: client.userAgent,
-                streamType: 'dash',
-                video: adaptive.video,
-                audio: adaptive.audio,
-                durationSec: durationSec,
-                captions: captions,
-                urlsToCheck: [adaptive.video.url, adaptive.audio.url]
-            };
+        var p = new Promise(function (resolve) {
+            var settled = false;
+            var pending = candidates.length;
+            var timer = setTimeout(function () {
+                if (settled) return;
+                settled = true;
+                resolve(null);
+            }, PROBE_TIMEOUT_MS);
+            if (timer.unref) timer.unref();
+
+            function done(winner) {
+                if (settled) return;
+                settled = true;
+                clearTimeout(timer);
+                resolve(winner);
+            }
+
+            for (var i = 0; i < candidates.length; i++) {
+                (function (candidateUrl) {
+                    httpFn({
+                        url: candidateUrl,
+                        method: 'GET',
+                        headers: {
+                            'User-Agent': userAgent || WATCH_UA,
+                            'Accept-Language': 'en-US,en;q=0.9',
+                            'Range': 'bytes=0-0'
+                        },
+                        timeoutMs: PROBE_TIMEOUT_MS,
+                        probeOnly: true,
+                        maxBytes: 64 * 1024
+                    }, null, function (err, res) {
+                        if (settled) return;
+                        if (!err && res && (res.status === 200 || res.status === 206)) {
+                            done(candidateUrl);
+                            return;
+                        }
+                        pending--;
+                        if (pending <= 0) done(null);
+                    });
+                })(candidates[i]);
+            }
+        });
+        if (probeMemo) probeMemo[rawUrl] = p;
+        return p;
+    }
+
+    function collectClientStreams(client, playerJson, bag) {
+        if (!bag.durationSec) {
+            bag.durationSec = Number(playerJson.videoDetails && playerJson.videoDetails.lengthSeconds) || 0;
         }
+        if (!bag.captions.length) {
+            bag.captions = extractCaptions(playerJson);
+        }
+        var sd = playerJson && playerJson.streamingData;
+        if (!sd) return;
+
+        collectAdaptiveFormats(sd.adaptiveFormats, client, bag.adaptiveVideos, bag.adaptiveAudios);
+
         if (typeof sd.hlsManifestUrl === 'string' && sd.hlsManifestUrl) {
-            return {
-                ok: true,
-                ytId: ytId,
+            bag.hlsManifests.push({
                 client: client.key,
+                priority: typeof client.priority === 'number' ? client.priority : 99,
                 userAgent: client.userAgent,
-                streamType: 'hls',
-                hlsUrl: sd.hlsManifestUrl,
-                durationSec: durationSec,
-                captions: captions,
-                urlsToCheck: [sd.hlsManifestUrl]
-            };
+                url: sd.hlsManifestUrl
+            });
         }
-        var mp4 = selectProgressiveMp4(sd.formats, maxHeight);
-        if (mp4) {
+
+        if (Array.isArray(sd.formats)) {
+            for (var i = 0; i < sd.formats.length; i++) {
+                var f = sd.formats[i];
+                if (!f || typeof f !== 'object') continue;
+                var copy = clonePlain(f);
+                copy._client = client.key;
+                copy._priority = typeof client.priority === 'number' ? client.priority : 99;
+                copy.userAgent = client.userAgent;
+                bag.progressives.push(copy);
+            }
+        }
+    }
+
+    function hasPreferredAdaptiveCoverage(bag) {
+        if (!bag.adaptiveVideos.length || !bag.adaptiveAudios.length) return false;
+        var hasAvc = false;
+        for (var i = 0; i < bag.adaptiveVideos.length; i++) {
+            if (bag.adaptiveVideos[i]._codecRank === 0) {
+                hasAvc = true;
+                break;
+            }
+        }
+        if (!hasAvc) return false;
+        for (var j = 0; j < bag.adaptiveAudios.length; j++) {
+            if (bag.adaptiveAudios[j]._codecRank <= 2) return true;
+        }
+        return false;
+    }
+
+    function hasAnyStreams(bag) {
+        return (bag.adaptiveVideos.length > 0 && bag.adaptiveAudios.length > 0) ||
+            bag.hlsManifests.length > 0 ||
+            bag.progressives.length > 0;
+    }
+
+    function tryPickAdaptive(ytId, bag, maxHeight, onlyTizenPreferred, probeMemo) {
+        var videos = [];
+        for (var i = 0; i < bag.adaptiveVideos.length; i++) {
+            var v = bag.adaptiveVideos[i];
+            if (onlyTizenPreferred && v._codecRank !== 0) continue;
+            videos.push(v);
+        }
+        if (!videos.length || !bag.adaptiveAudios.length) return Promise.resolve(null);
+
+        var capped = capVideoCandidates(videos, maxHeight);
+        capped.sort(compareVideoCandidates);
+
+        var audios = bag.adaptiveAudios.slice();
+        var maxTry = Math.min(capped.length, 3);
+        var idx = 0;
+
+        function nextVideo() {
+            if (idx >= maxTry) return Promise.resolve(null);
+            var vCand = capped[idx++];
+            return resolveReachableUrl(vCand.url, vCand.userAgent, probeMemo).then(function (vUrl) {
+                if (!vUrl) return nextVideo();
+                var sortedAudios = audios.slice().sort(function (a, b) {
+                    return compareAudioCandidates(a, b, vCand._client);
+                });
+                var aMaxTry = Math.min(sortedAudios.length, 3);
+                var aIdx = 0;
+
+                function nextAudio() {
+                    if (aIdx >= aMaxTry) return nextVideo();
+                    var aCand = sortedAudios[aIdx++];
+                    return resolveReachableUrl(aCand.url, aCand.userAgent, probeMemo).then(function (aUrl) {
+                        if (!aUrl) return nextAudio();
+                        var vOut = stripInternalCandidate(vCand);
+                        var aOut = stripInternalCandidate(aCand);
+                        vOut.url = vUrl;
+                        aOut.url = aUrl;
+                        return {
+                            ok: true,
+                            ytId: ytId,
+                            client: vCand._client,
+                            userAgent: vCand.userAgent,
+                            streamType: 'dash',
+                            video: vOut,
+                            audio: aOut,
+                            durationSec: bag.durationSec,
+                            captions: bag.captions,
+                            urlsToCheck: [vUrl, aUrl]
+                        };
+                    });
+                }
+                return nextAudio();
+            });
+        }
+
+        return nextVideo();
+    }
+
+    function tryPickHls(ytId, bag) {
+        if (!bag.hlsManifests.length) return null;
+        var sorted = bag.hlsManifests.slice().sort(function (a, b) {
+            var aPref = a.client === PREFERRED_SEPARATE_CLIENT ? 0 : 1;
+            var bPref = b.client === PREFERRED_SEPARATE_CLIENT ? 0 : 1;
+            if (aPref !== bPref) return aPref - bPref;
+            return a.priority - b.priority;
+        });
+        var h = sorted[0];
+        return {
+            ok: true,
+            ytId: ytId,
+            client: h.client,
+            userAgent: h.userAgent,
+            streamType: 'hls',
+            hlsUrl: h.url,
+            durationSec: bag.durationSec,
+            captions: bag.captions,
+            urlsToCheck: [h.url]
+        };
+    }
+
+    function tryPickProgressive(ytId, bag, maxHeight, probeMemo) {
+        var mp4 = selectProgressiveMp4(bag.progressives, maxHeight);
+        if (!mp4) return Promise.resolve(null);
+        var clientKey = '';
+        for (var i = 0; i < bag.progressives.length; i++) {
+            if (bag.progressives[i].url === mp4.url) {
+                clientKey = bag.progressives[i]._client || '';
+                break;
+            }
+        }
+        return resolveReachableUrl(mp4.url, mp4.userAgent || WATCH_UA, probeMemo).then(function (pUrl) {
+            if (!pUrl) return null;
+            mp4.url = pUrl;
             return {
                 ok: true,
                 ytId: ytId,
-                client: client.key,
-                userAgent: client.userAgent,
+                client: clientKey || 'android',
+                userAgent: mp4.userAgent || WATCH_UA,
                 streamType: 'mp4',
                 mp4: mp4,
-                durationSec: durationSec,
-                captions: captions,
-                urlsToCheck: [mp4.url]
+                durationSec: bag.durationSec,
+                captions: bag.captions,
+                urlsToCheck: [pUrl]
             };
-        }
-        return null;
+        });
+    }
+
+    function pickBestPlaybackFromBag(ytId, bag, maxHeight, probeMemo) {
+        return tryPickAdaptive(ytId, bag, maxHeight, true, probeMemo).then(function (dashAvc) {
+            if (dashAvc) return dashAvc;
+            var hls = tryPickHls(ytId, bag);
+            if (hls) return hls;
+            return tryPickProgressive(ytId, bag, maxHeight, probeMemo).then(function (mp4) {
+                if (mp4) return mp4;
+                return tryPickAdaptive(ytId, bag, maxHeight, false, probeMemo);
+            });
+        });
     }
 
     function computeExpiresAt(urlsToCheck) {
@@ -999,67 +1362,123 @@ function createExtractor(opts) {
             return null;
         }
         touchLru(key);
-        return entry.value;
+        return entry;
     }
 
     function putCached(key, val, urlsToCheck) {
         var expiresAt = computeExpiresAt(urlsToCheck || []);
-        if (expiresAt <= nowFn()) return;
+        if (expiresAt <= nowFn()) return nowFn() + CACHE_DEFAULT_TTL_MS;
         cache[key] = { value: val, expiresAt: expiresAt };
         touchLru(key);
         while (cacheOrder.length > CACHE_MAX_ENTRIES) {
             var evict = cacheOrder.shift();
             delete cache[evict];
         }
+        return expiresAt;
     }
 
     function runClientsOnce(ytId, watchCfg, maxHeight) {
         var ordered = getOrderedClients();
         var idx = 0;
-        var sawLoginRequired = false;
-        var sawRateLimit = false;
+        var bag = {
+            adaptiveVideos: [],
+            adaptiveAudios: [],
+            hlsManifests: [],
+            progressives: [],
+            captions: [],
+            durationSec: 0
+        };
+        var probeMemo = Object.create(null);
+        var loginRequiredCount = 0;
+        var botCheckCount = 0;
+        var ageCheckCount = 0;
+        var sawTransient = false;
         var lastReason = 'no_streams';
         var lastError = 'No playable streams found';
 
-        function next() {
-            if (idx >= ordered.length) {
+        function finishAllClients() {
+            if (!hasAnyStreams(bag)) {
+                if (botCheckCount > 0) {
+                    return Promise.resolve({
+                        ok: false,
+                        rateLimited: true,
+                        retryable: true,
+                        reason: 'rate_limited',
+                        error: lastError || 'Bot check triggered'
+                    });
+                }
+                if (loginRequiredCount === ordered.length && ordered.length > 0) {
+                    return Promise.resolve({
+                        ok: false,
+                        staleConfig: true,
+                        retryable: false,
+                        reason: 'LOGIN_REQUIRED',
+                        error: lastError
+                    });
+                }
                 return Promise.resolve({
                     ok: false,
-                    loginRequired: sawLoginRequired,
-                    rateLimited: sawRateLimit,
-                    reason: sawRateLimit ? 'rate_limited' : lastReason,
+                    rateLimited: false,
+                    retryable: sawTransient && ageCheckCount === 0,
+                    reason: lastReason,
                     error: lastError
                 });
+            }
+            return pickBestPlaybackFromBag(ytId, bag, maxHeight, probeMemo).then(function (picked) {
+                if (picked) return picked;
+                return {
+                    ok: false,
+                    rateLimited: false,
+                    retryable: false,
+                    reason: 'no_playable_formats',
+                    error: 'No compatible playable formats found'
+                };
+            });
+        }
+
+        function next() {
+            if (idx >= ordered.length) {
+                return finishAllClients();
             }
             var client = ordered[idx++];
             return callPlayerClient(ytId, client, watchCfg).then(function (resp) {
                 if (resp.rateLimited) {
-                    sawRateLimit = true;
-                    return { ok: false, rateLimited: true, reason: 'rate_limited', error: 'HTTP 429' };
+                    return { ok: false, rateLimited: true, retryable: true, reason: 'rate_limited', error: 'HTTP 429' };
                 }
-                if (resp.loginRequired) sawLoginRequired = true;
                 if (!resp.ok) {
+                    if (resp.botCheck) botCheckCount++;
+                    else if (resp.ageCheck) ageCheckCount++;
+                    else if (resp.loginRequired) loginRequiredCount++;
+                    else if (resp.retryable) sawTransient = true;
                     lastReason = resp.reason || 'client_failed';
                     lastError = resp.error || lastReason;
                     return next();
                 }
-                var picked = pickBestPlayback(ytId, client, resp.data, maxHeight);
-                if (!picked) {
-                    lastReason = 'no_playable_formats';
-                    lastError = 'No compatible formats on ' + client.key;
-                    return next();
+
+                collectClientStreams(client, resp.data, bag);
+
+                if (hasPreferredAdaptiveCoverage(bag)) {
+                    return tryPickAdaptive(ytId, bag, maxHeight, true, probeMemo).then(function (picked) {
+                        if (picked) return picked;
+                        return next();
+                    });
                 }
-                return picked;
+                return next();
             });
         }
         return next();
     }
 
-    function formatResultForLang(raw, lang) {
+    function formatResultForLang(raw, lang, expiresAt) {
         var out = clonePlain(raw);
         delete out.urlsToCheck;
         out.subtitles = sortSubtitles(raw.captions, lang || 'en');
         delete out.captions;
+        if (typeof expiresAt === 'number') {
+            out.expiresInMs = Math.max(0, expiresAt - nowFn());
+        } else if (typeof out.expiresInMs !== 'number') {
+            out.expiresInMs = CACHE_DEFAULT_TTL_MS;
+        }
         return out;
     }
 
@@ -1067,7 +1486,13 @@ function createExtractor(opts) {
         reqOpts = reqOpts || {};
         var ytId = extractVideoId(input);
         if (!ytId) {
-            return Promise.resolve({ ok: false, fallback: false, reason: 'invalid_id', error: 'Invalid YouTube video id' });
+            return Promise.resolve({
+                ok: false,
+                fallback: false,
+                retryable: false,
+                reason: 'invalid_id',
+                error: 'Invalid YouTube video id'
+            });
         }
         var maxHeight = typeof reqOpts.maxHeight === 'number' && reqOpts.maxHeight > 0 ? reqOpts.maxHeight : 1080;
         var lang = typeof reqOpts.lang === 'string' && reqOpts.lang ? reqOpts.lang : 'en';
@@ -1076,31 +1501,37 @@ function createExtractor(opts) {
         var hit = getCached(cacheKey);
         if (hit) {
             stats.hits++;
-            return Promise.resolve(formatResultForLang(hit, lang));
+            return Promise.resolve(formatResultForLang(hit.value, lang, hit.expiresAt));
         }
         if (isRateLimited()) {
-            return Promise.resolve({ ok: false, fallback: true, reason: 'rate_limited', error: 'Rate limit backoff active' });
+            return Promise.resolve({
+                ok: false,
+                fallback: true,
+                retryable: true,
+                retryAfterMs: Math.max(0, blockedUntil - nowFn()),
+                reason: 'rate_limited',
+                error: 'Rate limit backoff active'
+            });
         }
         stats.misses++;
 
         if (inFlight[cacheKey]) {
             return inFlight[cacheKey].then(function (res) {
                 if (!res.ok) return res;
-                return formatResultForLang(res, lang);
+                return formatResultForLang(res, lang, res._expiresAt);
             });
         }
 
         var job = fetchWatchConfig(ytId, false).then(function (watchCfg) {
             if (watchCfg.rateLimited) {
-                recordFailure(true);
-                return { ok: false, fallback: true, reason: 'rate_limited', error: 'Watch page HTTP 429' };
+                return { ok: false, rateLimited: true, retryable: true, reason: 'rate_limited', error: 'Watch page HTTP 429' };
             }
             return runClientsOnce(ytId, watchCfg, maxHeight).then(function (attempt) {
-                if (!attempt.ok && attempt.loginRequired) {
+                if (!attempt.ok && attempt.staleConfig) {
+                    cachedWatchConfig = null;
                     return fetchWatchConfig(ytId, true).then(function (freshCfg) {
                         if (freshCfg.rateLimited) {
-                            recordFailure(true);
-                            return { ok: false, fallback: true, reason: 'rate_limited', error: 'Watch page HTTP 429' };
+                            return { ok: false, rateLimited: true, retryable: true, reason: 'rate_limited', error: 'Watch page HTTP 429' };
                         }
                         return runClientsOnce(ytId, freshCfg, maxHeight);
                     });
@@ -1112,35 +1543,52 @@ function createExtractor(opts) {
             if (finalRes.ok) {
                 lastWorkingKey = finalRes.client;
                 recordSuccess();
-                putCached(cacheKey, finalRes, finalRes.urlsToCheck);
-                return finalRes;
+                var expiresAt = putCached(cacheKey, finalRes, finalRes.urlsToCheck);
+                var stored = clonePlain(finalRes);
+                stored._expiresAt = expiresAt;
+                return stored;
             }
-            stats.errors++;
-            recordFailure(!!finalRes.rateLimited);
-            return {
+            var isRate = !!finalRes.rateLimited;
+            var isRetryable = isRate || !!finalRes.retryable;
+            if (isRate) {
+                tripRateLimit(finalRes.error || 'HTTP 429');
+            }
+            if (isRetryable) {
+                stats.errors++;
+            }
+            var failOut = {
                 ok: false,
                 fallback: true,
-                reason: finalRes.rateLimited ? 'rate_limited' : (finalRes.reason || 'extraction_failed'),
+                retryable: isRetryable,
+                reason: isRate ? 'rate_limited' : (finalRes.reason || 'extraction_failed'),
                 error: finalRes.error || finalRes.reason || 'Extraction failed'
             };
+            if (isRate) {
+                failOut.retryAfterMs = Math.max(0, blockedUntil - nowFn());
+            }
+            return failOut;
         }, function (err) {
             delete inFlight[cacheKey];
             stats.errors++;
-            recordFailure(false);
-            return { ok: false, fallback: true, reason: 'internal_error', error: String(err && err.message || err) };
+            return {
+                ok: false,
+                fallback: true,
+                retryable: true,
+                reason: 'internal_error',
+                error: String(err && err.message || err)
+            };
         });
 
         inFlight[cacheKey] = job;
         return job.then(function (res) {
             if (!res.ok) return res;
-            return formatResultForLang(res, lang);
+            return formatResultForLang(res, lang, res._expiresAt);
         });
     }
 
     function clearCache() {
         cache = Object.create(null);
         cacheOrder = [];
-        consecutiveFailures = 0;
         backoffIdx = 0;
         blockedUntil = 0;
     }
@@ -1166,6 +1614,7 @@ function createExtractor(opts) {
         isRateLimited: isRateLimited,
         getStatus: getStatus,
         syncProfiles: syncProfiles,
+        prewarmWatchConfig: prewarmWatchConfig,
         startBackgroundSync: startBackgroundSync,
         stopBackgroundSync: stopBackgroundSync
     };
@@ -1175,6 +1624,7 @@ module.exports = {
     DEFAULT_CLIENTS: DEFAULT_CLIENTS,
     FALLBACK_API_KEY: FALLBACK_API_KEY,
     SOCS_COOKIE: SOCS_COOKIE,
+    KOTLIN_SOURCE_URL: KOTLIN_SOURCE_URL,
     createExtractor: createExtractor,
     extractVideoId: extractVideoId,
     parseKotlinClients: parseKotlinClients,
@@ -1182,5 +1632,6 @@ module.exports = {
     selectAdaptivePair: selectAdaptivePair,
     selectProgressiveMp4: selectProgressiveMp4,
     extractCaptions: extractCaptions,
-    sortSubtitles: sortSubtitles
+    sortSubtitles: sortSubtitles,
+    buildCdnProbeCandidates: buildCdnProbeCandidates
 };

@@ -201,7 +201,12 @@ function runUnitTests() {
     assert.ok(adaptive && adaptive.audio.url === 'https://rr1.googlevideo.com/a-orig');
     console.log('PASS [unit] audioIsDefault filters out non-default dubs');
 
-    // 6. parseKotlinClients
+    // 6. parseKotlinClients + dev KOTLIN_SOURCE_URL + DEFAULT_CLIENTS priority
+    assert.ok(extractorLib.KOTLIN_SOURCE_URL.indexOf('/NuvioTV/dev/') >= 0, 'KOTLIN_SOURCE_URL must point to dev branch');
+    assert.strictEqual(extractorLib.DEFAULT_CLIENTS[0].key, 'visionos');
+    assert.strictEqual(extractorLib.DEFAULT_CLIENTS[1].key, 'android');
+    assert.strictEqual(extractorLib.DEFAULT_CLIENTS[2].key, 'ios');
+
     var ktSample = [
         'private data class YouTubeClient(val key: String, val id: String)',
         'private val CLIENTS = listOf(',
@@ -219,6 +224,14 @@ function runUnitTests() {
         '        priority = 2',
         '    ),',
         '    YouTubeClient(',
+        '        key = "android",',
+        '        id = "3",',
+        '        version = "20.10.35",',
+        '        userAgent = "com.google.android.youtube/20.10.35",',
+        '        context = mapOf("clientName" to "ANDROID", "clientVersion" to "20.10.35"),',
+        '        priority = 1',
+        '    ),',
+        '    YouTubeClient(',
         '        key = "visionos",',
         '        id = "101",',
         '        version = "1.02",',
@@ -229,30 +242,56 @@ function runUnitTests() {
         ')'
     ].join('\n');
     var parsedClients = extractorLib.parseKotlinClients(ktSample);
-    assert.ok(Array.isArray(parsedClients) && parsedClients.length === 2);
+    assert.ok(Array.isArray(parsedClients) && parsedClients.length === 3);
     assert.strictEqual(parsedClients[0].key, 'visionos');
-    assert.strictEqual(parsedClients[1].key, 'ios');
-    assert.strictEqual(parsedClients[1].context.androidSdkVersion, 34);
+    assert.strictEqual(parsedClients[1].key, 'android');
+    assert.strictEqual(parsedClients[2].key, 'ios');
+    assert.strictEqual(parsedClients[2].context.androidSdkVersion, 34);
     assert.strictEqual(extractorLib.parseKotlinClients('not kotlin'), null);
-    console.log('PASS [unit] parseKotlinClients');
+    console.log('PASS [unit] parseKotlinClients + dev KOTLIN_SOURCE_URL');
 
-    // 7. Rate-limit gate, LRU/in-flight dedup, dynamic client ordering
+    // 7. Per-video misses never trip global backoff; 429/bot-check trips rate-limit; stale visitor refresh; prewarm; LRU/dedup
     return Promise.resolve().then(function () {
         var fakeNow = 1000000;
+        var watchCalls = 0;
         var playerCalls = 0;
-        var failMode = true;
+        var mode = 'unplayable'; // 'unplayable' | 'age' | 'stale_login' | 'bot' | '429' | 'ok'
         var ext = extractorLib.createExtractor({
             now: function () { return fakeNow; },
             disableBackgroundSync: true,
             httpRequest: function (opts, body, cb) {
                 if (opts.url.indexOf('youtube.com/watch') >= 0) {
-                    cb(null, { status: 200, headers: {}, body: '"INNERTUBE_API_KEY":"TESTKEY","VISITOR_DATA":"V123"' });
+                    watchCalls++;
+                    cb(null, {
+                        status: 200,
+                        headers: {},
+                        body: '"INNERTUBE_API_KEY":"TESTKEY","VISITOR_DATA":"V' + watchCalls + '"'
+                    });
                     return;
                 }
                 playerCalls++;
-                if (failMode) {
-                    cb(null, { status: 200, headers: {}, body: JSON.stringify({ playabilityStatus: { status: 'UNPLAYABLE', reason: 'Nope' } }) });
+                if (mode === '429') {
+                    cb(null, { status: 429, headers: {}, body: '' });
                     return;
+                }
+                if (mode === 'unplayable') {
+                    cb(null, { status: 200, headers: {}, body: JSON.stringify({ playabilityStatus: { status: 'UNPLAYABLE', reason: 'Video unavailable' } }) });
+                    return;
+                }
+                if (mode === 'age') {
+                    cb(null, { status: 200, headers: {}, body: JSON.stringify({ playabilityStatus: { status: 'LOGIN_REQUIRED', reason: 'Sign in to confirm your age' } }) });
+                    return;
+                }
+                if (mode === 'bot') {
+                    cb(null, { status: 200, headers: {}, body: JSON.stringify({ playabilityStatus: { status: 'LOGIN_REQUIRED', reason: 'Sign in to confirm you\'re not a bot' } }) });
+                    return;
+                }
+                if (mode === 'stale_login') {
+                    var reqJson = JSON.parse(body);
+                    if (reqJson.context.client.visitorData === 'V1') {
+                        cb(null, { status: 200, headers: {}, body: JSON.stringify({ playabilityStatus: { status: 'LOGIN_REQUIRED', reason: 'Sign in to view' } }) });
+                        return;
+                    }
                 }
                 var expireSec = Math.floor((fakeNow + 3600000) / 1000);
                 cb(null, {
@@ -289,27 +328,72 @@ function runUnitTests() {
             }
         });
 
-        // 3 failures -> trip rate-limit gate (2 min)
-        return ext.extract('aaaaaaaaaaa').then(function (r1) {
+        // Prewarm watchConfig once
+        return ext.prewarmWatchConfig().then(function () {
+            assert.strictEqual(watchCalls, 1);
+            // 4 per-video UNPLAYABLE / age-check misses -> must NOT trip rate limit or increment errors
+            return ext.extract('aaaaaaaaaaa');
+        }).then(function (r1) {
             assert.strictEqual(r1.ok, false);
+            assert.strictEqual(r1.retryable, false);
+            assert.strictEqual(r1.reason, 'UNPLAYABLE');
+            assert.strictEqual(watchCalls, 1, 'warm watchConfig reused');
             return ext.extract('bbbbbbbbbbb');
         }).then(function (r2) {
             assert.strictEqual(r2.ok, false);
+            assert.strictEqual(r2.retryable, false);
             return ext.extract('ccccccccccc');
         }).then(function (r3) {
             assert.strictEqual(r3.ok, false);
+            mode = 'age';
+            return ext.extract('c2c2c2c2c2c');
+        }).then(function (rAge) {
+            assert.strictEqual(rAge.ok, false);
+            assert.strictEqual(rAge.reason, 'LOGIN_REQUIRED');
+            assert.strictEqual(rAge.retryable, false);
+            assert.strictEqual(watchCalls, 1, 'age-check must not re-fetch watch page');
+            assert.strictEqual(ext.isRateLimited(), false, 'per-video misses must NOT trip global backoff');
+            assert.strictEqual(ext.getStatus().errors, 0, 'per-video misses must NOT count as errors');
+
+            // Stale visitor LOGIN_REQUIRED across all clients -> forces 1 watchConfig refresh -> succeeds
+            mode = 'stale_login';
+            return ext.extract('st123456789');
+        }).then(function (rStale) {
+            assert.strictEqual(rStale.ok, true);
+            assert.strictEqual(watchCalls, 2, 'stale LOGIN_REQUIRED must refresh watchConfig once');
+
+            // Bot-check with empty streams -> DOES trip rate limit (60s first step)
+            mode = 'bot';
+            return ext.extract('bot12345678');
+        }).then(function (rBot) {
+            assert.strictEqual(rBot.ok, false);
+            assert.strictEqual(rBot.reason, 'rate_limited');
+            assert.strictEqual(rBot.retryable, true);
+            assert.ok(typeof rBot.retryAfterMs === 'number' && rBot.retryAfterMs > 0);
             assert.strictEqual(ext.isRateLimited(), true);
+
             var callsBefore = playerCalls;
-            return ext.extract('ddddddddddd').then(function (r4) {
-                assert.strictEqual(r4.ok, false);
-                assert.strictEqual(r4.fallback, true);
-                assert.strictEqual(r4.reason, 'rate_limited');
+            return ext.extract('ddddddddddd').then(function (rBlocked) {
+                assert.strictEqual(rBlocked.ok, false);
+                assert.strictEqual(rBlocked.fallback, true);
+                assert.strictEqual(rBlocked.reason, 'rate_limited');
+                assert.strictEqual(rBlocked.retryable, true);
                 assert.strictEqual(playerCalls, callsBefore, 'rate-limited call must not hit YouTube');
             });
         }).then(function () {
-            // Advance clock past 2 min backoff and verify in-flight dedup + cache hit
+            // Advance clock past 60s first backoff -> HTTP 429 trips 120s second backoff
+            fakeNow += 60 * 1000 + 10;
+            mode = '429';
+            return ext.extract('rate429test');
+        }).then(function (r429) {
+            assert.strictEqual(r429.ok, false);
+            assert.strictEqual(r429.reason, 'rate_limited');
+            assert.strictEqual(ext.isRateLimited(), true);
+            assert.ok(r429.retryAfterMs >= 100000);
+
+            // Advance clock past 120s -> verify in-flight dedup + cache hit + expiresInMs
             fakeNow += 2 * 60 * 1000 + 10;
-            failMode = false;
+            mode = 'ok';
             var callsBefore = playerCalls;
             return Promise.all([
                 ext.extract('eeeeeeeeeee'),
@@ -317,6 +401,7 @@ function runUnitTests() {
             ]).then(function (pair) {
                 assert.strictEqual(pair[0].ok, true);
                 assert.strictEqual(pair[1].ok, true);
+                assert.ok(typeof pair[0].expiresInMs === 'number' && pair[0].expiresInMs > 0);
                 assert.strictEqual(playerCalls - callsBefore, 1, 'concurrent calls share one in-flight extraction');
                 return ext.extract('eeeeeeeeeee');
             }).then(function (cachedRes) {
@@ -325,7 +410,118 @@ function runUnitTests() {
             });
         });
     }).then(function () {
-        console.log('PASS [unit] rate-limit gate, in-flight dedup & bounded LRU cache');
+        console.log('PASS [unit] per-video misses isolated, 429/bot backoff, stale-visitor refresh, prewarm & LRU');
+
+        // 7b. Multi-client accumulation (prefer avc1 DASH across clients over HLS) + HDR/AV1/hasN filter + mn= CDN probe
+        var probeHits = [];
+        var multiExt = extractorLib.createExtractor({
+            disableBackgroundSync: true,
+            httpRequest: function (opts, body, cb) {
+                if (opts.url.indexOf('youtube.com/watch') >= 0) {
+                    cb(null, { status: 200, headers: {}, body: '"INNERTUBE_API_KEY":"K","VISITOR_DATA":"V"' });
+                    return;
+                }
+                if (opts.url.indexOf('googlevideo.com') >= 0) {
+                    probeHits.push(opts.url);
+                    if (opts.url.indexOf('rr1---sn-bad-1') >= 0) {
+                        cb(null, { status: 403, headers: {}, body: '' });
+                        return;
+                    }
+                    if (opts.url.indexOf('rr2---sn-good-2') >= 0) {
+                        cb(null, { status: 206, headers: {}, body: '' });
+                        return;
+                    }
+                    cb(null, { status: 206, headers: {}, body: '' });
+                    return;
+                }
+                var reqJson = JSON.parse(body);
+                var cName = reqJson.context.client.clientName;
+                if (cName === 'VISIONOS') {
+                    // Only HLS on visionos -> must keep querying android for avc1 DASH
+                    cb(null, {
+                        status: 200,
+                        headers: {},
+                        body: JSON.stringify({
+                            playabilityStatus: { status: 'OK' },
+                            videoDetails: { lengthSeconds: '60' },
+                            streamingData: { hlsManifestUrl: 'https://manifest.googlevideo.com/master.m3u8' }
+                        })
+                    });
+                    return;
+                }
+                if (cName === 'ANDROID') {
+                    cb(null, {
+                        status: 200,
+                        headers: {},
+                        body: JSON.stringify({
+                            playabilityStatus: { status: 'OK' },
+                            videoDetails: { lengthSeconds: '60' },
+                            streamingData: {
+                                adaptiveFormats: [
+                                    {
+                                        itag: 399,
+                                        mimeType: 'video/mp4; codecs="av01.0.08M.08"',
+                                        width: 1920,
+                                        height: 1080,
+                                        fps: 30,
+                                        bitrate: 4000000,
+                                        url: 'https://rr1---sn-good-2.googlevideo.com/av1',
+                                        initRange: { start: '0', end: '10' },
+                                        indexRange: { start: '11', end: '20' }
+                                    },
+                                    {
+                                        itag: 299,
+                                        mimeType: 'video/mp4; codecs="avc1.64002a"',
+                                        qualityLabel: '1080p60 HDR',
+                                        colorInfo: { transferCharacteristics: 'TRANSFER_CHARACTERISTICS_SMPTEST2084' },
+                                        width: 1920,
+                                        height: 1080,
+                                        fps: 60,
+                                        bitrate: 5000000,
+                                        url: 'https://rr1---sn-good-2.googlevideo.com/hdr',
+                                        initRange: { start: '0', end: '10' },
+                                        indexRange: { start: '11', end: '20' }
+                                    },
+                                    {
+                                        itag: 137,
+                                        mimeType: 'video/mp4; codecs="avc1.640028"',
+                                        width: 1920,
+                                        height: 1080,
+                                        fps: 24,
+                                        bitrate: 2500000,
+                                        url: 'https://rr1---sn-bad-1.googlevideo.com/videoplayback?mn=sn-bad-1,sn-good-2&expire=9999999999',
+                                        initRange: { start: '0', end: '10' },
+                                        indexRange: { start: '11', end: '20' }
+                                    },
+                                    {
+                                        itag: 140,
+                                        mimeType: 'audio/mp4; codecs="mp4a.40.2"',
+                                        bitrate: 128000,
+                                        url: 'https://rr1---sn-bad-1.googlevideo.com/audioplayback?mn=sn-bad-1,sn-good-2&expire=9999999999',
+                                        initRange: { start: '0', end: '10' },
+                                        indexRange: { start: '11', end: '20' }
+                                    }
+                                ]
+                            }
+                        })
+                    });
+                    return;
+                }
+                cb(null, { status: 200, headers: {}, body: JSON.stringify({ playabilityStatus: { status: 'UNPLAYABLE' } }) });
+            }
+        });
+
+        return multiExt.extract('multi123456').then(function (res) {
+            assert.strictEqual(res.ok, true);
+            assert.strictEqual(res.streamType, 'dash', 'android avc1 DASH must beat visionos HLS');
+            assert.strictEqual(res.client, 'android');
+            assert.strictEqual(res.video.itag, '137', 'HDR and AV1 filtered out');
+            assert.ok(res.video.url.indexOf('rr2---sn-good-2.googlevideo.com') >= 0, 'CDN mn= failover picked reachable alternate');
+            assert.ok(res.audio.url.indexOf('rr2---sn-good-2.googlevideo.com') >= 0);
+            assert.ok(probeHits.length >= 2);
+            console.log('PASS [unit] multi-client accumulation, HDR/AV1 filter & mn= CDN probe');
+        });
+    }).then(function () {
 
         // 8. /stream Range forwarding & socket cleanup on client close
         var upstreamAborted = false;
@@ -684,6 +880,211 @@ function runUnitTests() {
             });
         }).then(function () {
             console.log('PASS [unit] address.js + LAN mode self-only 403 guard & validated Host BaseURL');
+
+            // 11. HLS .m3u8 master & media playlist rewriting (CORS *, User-Agent, Range, 403 guard) + /trailer error contract
+            var hlsUpstreamUas = [];
+            var hlsUpstreamRanges = [];
+            var hlsUpstream = http.createServer(function (req, res) {
+                hlsUpstreamUas.push(req.headers['user-agent'] || '');
+                hlsUpstreamRanges.push(req.headers.range || '');
+                var host = 'http://127.0.0.1:' + hlsUpstream.address().port;
+                if (req.url === '/master.m3u8') {
+                    res.writeHead(200, { 'Content-Type': 'application/vnd.apple.mpegurl' });
+                    res.end([
+                        '#EXTM3U',
+                        '#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID="aud",NAME="English",URI="/audio.m3u8"',
+                        '#EXT-X-MEDIA:TYPE=SUBTITLES,GROUP-ID="subs",NAME="English",URI="' + host + '/subs.m3u8"',
+                        '#EXT-X-STREAM-INF:BANDWIDTH=2000000,RESOLUTION=1920x1080,AUDIO="aud",SUBTITLES="subs"',
+                        '/video.m3u8'
+                    ].join('\n') + '\n');
+                    return;
+                }
+                if (req.url === '/video.m3u8') {
+                    res.writeHead(200, { 'Content-Type': 'application/vnd.apple.mpegurl' });
+                    res.end([
+                        '#EXTM3U',
+                        '#EXT-X-MAP:URI="init.mp4"',
+                        '#EXTINF:2.0,',
+                        '/seg0.m4s',
+                        '#EXT-X-ENDLIST'
+                    ].join('\n') + '\n');
+                    return;
+                }
+                if (req.url === '/audio.m3u8') {
+                    res.writeHead(200, { 'Content-Type': 'application/vnd.apple.mpegurl' });
+                    res.end('#EXTM3U\n#EXTINF:2.0,\n/aud0.m4s\n#EXT-X-ENDLIST\n');
+                    return;
+                }
+                if (req.url === '/subs.m3u8') {
+                    res.writeHead(200, { 'Content-Type': 'application/vnd.apple.mpegurl' });
+                    res.end('#EXTM3U\n#EXTINF:2.0,\n/sub0.vtt\n#EXT-X-ENDLIST\n');
+                    return;
+                }
+                if (req.url === '/seg0.m4s' || req.url === '/init.mp4') {
+                    var bytes = Buffer.from('ABCDEFGH');
+                    if (req.headers.range === 'bytes=0-3') {
+                        res.writeHead(206, {
+                            'Content-Type': 'video/mp4',
+                            'Content-Range': 'bytes 0-3/8',
+                            'Content-Length': '4',
+                            'Accept-Ranges': 'bytes'
+                        });
+                        res.end(bytes.slice(0, 4));
+                        return;
+                    }
+                    res.writeHead(200, { 'Content-Type': 'video/mp4', 'Content-Length': '8' });
+                    res.end(bytes);
+                    return;
+                }
+                res.writeHead(404);
+                res.end();
+            });
+
+            return new Promise(function (resolve, reject) {
+                hlsUpstream.listen(0, '127.0.0.1', function () {
+                    var upPort = hlsUpstream.address().port;
+                    var allowPeer = true;
+                    var fakeIfacesHls = {
+                        lo: [{ address: '127.0.0.1', family: 'IPv4', internal: true }],
+                        eth0: [{ address: '192.168.1.50', family: 'IPv4', internal: false }]
+                    };
+                    var hlsExt = {
+                        extract: function (ytId) {
+                            if (ytId === 'miss422test') {
+                                return Promise.resolve({ ok: false, fallback: true, retryable: false, reason: 'UNPLAYABLE', error: 'Unavailable' });
+                            }
+                            if (ytId === 'rate429test') {
+                                return Promise.resolve({ ok: false, fallback: true, retryable: true, retryAfterMs: 60000, reason: 'rate_limited', error: 'HTTP 429' });
+                            }
+                            if (ytId === 'net503test1') {
+                                return Promise.resolve({ ok: false, fallback: true, retryable: true, reason: 'network_error', error: 'Timeout' });
+                            }
+                            return Promise.resolve({
+                                ok: true,
+                                ytId: ytId,
+                                client: 'visionos',
+                                userAgent: 'VisionOS-UA/1.02',
+                                streamType: 'hls',
+                                hlsUrl: 'http://127.0.0.1:' + upPort + '/master.m3u8',
+                                durationSec: 45,
+                                expiresInMs: 1200000,
+                                subtitles: [{ lang: 'en', name: 'English', isAutoGenerated: false, url: 'https://www.youtube.com/api/timedtext?fmt=vtt' }]
+                            });
+                        },
+                        clearCache: function () {},
+                        getStatus: function () {
+                            return { activeClients: ['visionos'], lastWorkingClient: 'visionos', rateLimited: false, cacheSize: 1, hits: 0, misses: 1, errors: 0 };
+                        }
+                    };
+
+                    var hp = proxyLib.createProxy({
+                        host: '0.0.0.0',
+                        port: 0,
+                        displayHost: '192.168.1.50',
+                        ifaces: function () { return fakeIfacesHls; },
+                        allow: function () { return allowPeer; },
+                        extractor: hlsExt,
+                        disableBackgroundSync: true
+                    });
+
+                    hp.listen().then(function (addr) {
+                        var port = addr.port;
+                        var baseLocal = 'http://127.0.0.1:' + port;
+                        var lanHost = '192.168.1.50:' + port;
+
+                        // Contract checks: 400 / 422 / 429 / 503
+                        return requestRaw(baseLocal + '/trailer?v=bad').then(function (r400) {
+                            assert.strictEqual(r400.status, 400);
+                            var b400 = JSON.parse(r400.body.toString('utf8'));
+                            assert.strictEqual(b400.ok, false);
+                            assert.strictEqual(b400.retryable, false);
+                            return requestRaw(baseLocal + '/trailer?v=miss422test');
+                        }).then(function (r422) {
+                            assert.strictEqual(r422.status, 422);
+                            var b422 = JSON.parse(r422.body.toString('utf8'));
+                            assert.strictEqual(b422.ok, false);
+                            assert.strictEqual(b422.fallback, true);
+                            assert.strictEqual(b422.retryable, false);
+                            assert.strictEqual(b422.reason, 'UNPLAYABLE');
+                            return requestRaw(baseLocal + '/trailer?v=rate429test');
+                        }).then(function (r429) {
+                            assert.strictEqual(r429.status, 429);
+                            var b429 = JSON.parse(r429.body.toString('utf8'));
+                            assert.strictEqual(b429.ok, false);
+                            assert.strictEqual(b429.retryable, true);
+                            assert.strictEqual(b429.retryAfterMs, 60000);
+                            return requestRaw(baseLocal + '/trailer?v=net503test1');
+                        }).then(function (r503) {
+                            assert.strictEqual(r503.status, 503);
+                            var b503 = JSON.parse(r503.body.toString('utf8'));
+                            assert.strictEqual(b503.ok, false);
+                            assert.strictEqual(b503.retryable, true);
+                            return requestRaw(baseLocal + '/trailer?v=hlstest1234', { Host: lanHost });
+                        }).then(function (r200) {
+                            assert.strictEqual(r200.status, 200);
+                            var b200 = JSON.parse(r200.body.toString('utf8'));
+                            assert.strictEqual(b200.streamType, 'hls');
+                            assert.strictEqual(b200.expiresInMs, 1200000);
+                            assert.strictEqual(b200.subtitles[0].label, 'English');
+                            assert.ok(b200.url.indexOf('http://' + lanHost + '/hls?token=') === 0);
+
+                            var hlsTok = /token=([a-f0-9]+)/.exec(b200.url)[1];
+                            return requestRaw(baseLocal + '/hls?token=' + hlsTok, { Host: lanHost }).then(function (masterRes) {
+                                assert.strictEqual(masterRes.status, 200);
+                                assert.strictEqual(masterRes.headers['access-control-allow-origin'], '*');
+                                assert.ok(String(masterRes.headers['content-type']).indexOf('mpegurl') >= 0);
+                                var masterBody = masterRes.body.toString('utf8');
+                                assert.ok(masterBody.indexOf('127.0.0.1:' + upPort) < 0, 'master .m3u8 must rewrite all upstream URLs');
+                                var proxyPrefix = 'http://' + lanHost + '/hls?token=' + hlsTok + '&id=';
+                                var lines = masterBody.trim().split('\n');
+                                var videoVariantPath = lines[lines.length - 1];
+                                assert.ok(videoVariantPath.indexOf(proxyPrefix) === 0, 'variant URI routed through validated LAN proxy');
+                                var audMatch = /TYPE=AUDIO[^\n]*URI="([^"]+)"/.exec(masterBody);
+                                assert.ok(audMatch && audMatch[1].indexOf(proxyPrefix) === 0, 'audio playlist URI routed through proxy');
+                                var subMatch = /TYPE=SUBTITLES[^\n]*URI="([^"]+)"/.exec(masterBody);
+                                assert.ok(subMatch && subMatch[1].indexOf(proxyPrefix) === 0, 'subtitle playlist URI routed through proxy');
+
+                                var varQuery = urlLib.parse(videoVariantPath).path;
+                                return requestRaw(baseLocal + varQuery, { Host: lanHost }).then(function (varRes) {
+                                    assert.strictEqual(varRes.status, 200);
+                                    assert.strictEqual(varRes.headers['access-control-allow-origin'], '*');
+                                    var varBody = varRes.body.toString('utf8');
+                                    assert.ok(varBody.indexOf('init.mp4') < 0 && varBody.indexOf('seg0.m4s') < 0, 'media .m3u8 must rewrite init & segment URLs');
+                                    var mapMatch = /#EXT-X-MAP:URI="([^"]+)"/.exec(varBody);
+                                    assert.ok(mapMatch && mapMatch[1].indexOf(proxyPrefix) === 0);
+                                    var varLines = varBody.trim().split('\n');
+                                    var segUrl = varLines[varLines.length - 2];
+                                    assert.ok(segUrl.indexOf(proxyPrefix) === 0);
+
+                                    var segQuery = urlLib.parse(segUrl).path;
+                                    return requestRaw(baseLocal + segQuery, { Host: lanHost, Range: 'bytes=0-3' }).then(function (segRes) {
+                                        assert.strictEqual(segRes.status, 206);
+                                        assert.strictEqual(segRes.headers['access-control-allow-origin'], '*');
+                                        assert.strictEqual(segRes.body.toString('utf8'), 'ABCD');
+                                        assert.ok(hlsUpstreamUas.every(function (ua) { return ua === 'VisionOS-UA/1.02'; }), 'all HLS upstream requests use client UA');
+                                        assert.ok(hlsUpstreamRanges.indexOf('bytes=0-3') >= 0, 'Range header forwarded on HLS segment');
+
+                                        // Unknown asset id -> 404; non-local peer -> 403
+                                        return requestRaw(baseLocal + '/hls?token=' + hlsTok + '&id=999999', { Host: lanHost });
+                                    }).then(function (r404) {
+                                        assert.strictEqual(r404.status, 404);
+                                        allowPeer = false;
+                                        return requestRaw(baseLocal + varQuery, { Host: lanHost });
+                                    }).then(function (r403) {
+                                        assert.strictEqual(r403.status, 403);
+                                    });
+                                });
+                            });
+                        }).then(function () {
+                            return hp.close();
+                        }).then(function () {
+                            hlsUpstream.close(resolve);
+                        });
+                    }).catch(reject);
+                });
+            }).then(function () {
+                console.log('PASS [unit] HLS master/media .m3u8 proxy rewrite (CORS/UA/Range/403) & /trailer status contract');
+            });
         });
     }).then(function () {
         console.log('PASS [unit] plugin lifecycle start -> stop -> restart (no EADDRINUSE)');
@@ -692,65 +1093,116 @@ function runUnitTests() {
 
 function runLiveSmokeTests() {
     var videos = [
-        { id: 'g4Hbz2jLxvQ', name: 'Spider-Verse', expectCaptions: false },
-        { id: 'PLl99DlL6b4', name: 'Shawshank', expectCaptions: false },
-        { id: 'Way9Dexny3w', name: 'Dune Part Two', expectCaptions: true }
+        { id: 'Way9Dexny3w', name: 'Dune Part Two', expectOk: true, expectCaptions: true, useUrl: true },
+        { id: 'g4Hbz2jLxvQ', name: 'Spider-Verse', expectOk: true, expectCaptions: false },
+        { id: 'PLl99DlL6b4', name: 'Shawshank', expectOk: true, expectCaptions: false },
+        { id: 'TbQm5doF_Uc', name: 'Frozen (COPPA)', expectOk: true, expectCaptions: false },
+        { id: 'B65hW9YYY5A', name: 'Studio CDN Probe', expectOk: true, expectCaptions: false },
+        { id: 'uYPbbksJxIg', name: 'Oppenheimer', expectOk: true, expectCaptions: false },
+        { id: 'TcMBFSGVi1c', name: 'Endgame', expectOk: true, expectCaptions: false },
+        { id: 'mqqft2x_Aa4', name: 'The Batman', expectOk: true, expectCaptions: false },
+        { id: 'JfVOs4VSpmA', name: 'No Way Home', expectOk: true, expectCaptions: false },
+        { id: '73_1biulkYk', name: 'Deadpool & Wolverine', expectOk: true, expectCaptions: false },
+        { id: 'FyKWUTwSYAs', name: 'Age-gated miss', expectOk: false, expectStatus: 422 },
+        { id: 'badid', name: 'Invalid ID', expectOk: false, expectStatus: 400 }
     ];
 
     var proxy = proxyLib.createProxy({ port: 0, disableBackgroundSync: true });
+    var okCount = 0;
+    var okTotal = 0;
     return proxy.listen().then(function (addr) {
         var base = 'http://127.0.0.1:' + addr.port;
         var p = Promise.resolve();
 
         videos.forEach(function (v) {
             p = p.then(function () {
-                var queryParam = v.id === 'Way9Dexny3w'
+                var queryParam = v.useUrl
                     ? 'youtube_url=' + encodeURIComponent('https://www.youtube.com/watch?v=' + v.id) + '&lang=en'
                     : 'v=' + v.id + '&lang=en';
+                var t0 = Date.now();
 
                 return requestRaw(base + '/trailer?' + queryParam).then(function (trRes) {
-                    assert.strictEqual(trRes.status, 200, v.name + ' /trailer expected 200, got ' + trRes.status + ' ' + trRes.body.toString('utf8'));
+                    var dt = Date.now() - t0;
                     var data = JSON.parse(trRes.body.toString('utf8'));
+                    if (!v.expectOk) {
+                        assert.strictEqual(trRes.status, v.expectStatus, v.name + ' expected HTTP ' + v.expectStatus + ', got ' + trRes.status + ' ' + JSON.stringify(data));
+                        assert.strictEqual(data.ok, false);
+                        assert.strictEqual(data.retryable, false);
+                        console.log('PASS [live]', v.name, '(' + v.id + '): HTTP', trRes.status, 'reason=' + data.reason, dt + 'ms');
+                        return;
+                    }
+
+                    okTotal++;
+                    assert.strictEqual(trRes.status, 200, v.name + ' /trailer expected 200, got ' + trRes.status + ' ' + JSON.stringify(data));
                     assert.strictEqual(data.ok, true, v.name + ' ok=true');
                     assert.strictEqual(data.ytId, v.id);
-                    assert.strictEqual(data.streamType, 'dash', v.name + ' expected DASH adaptive stream');
+                    okCount++;
 
-                    return requestRaw(data.url).then(function (mpdRes) {
-                        assert.strictEqual(mpdRes.status, 200, v.name + ' /mpd expected 200');
-                        var xml = mpdRes.body.toString('utf8');
-                        assert.ok(xml.indexOf('<MPD ') >= 0 && xml.indexOf('<BaseURL>') >= 0, v.name + ' valid MPD XML');
+                    if (data.streamType === 'dash') {
+                        return requestRaw(data.url).then(function (mpdRes) {
+                            assert.strictEqual(mpdRes.status, 200, v.name + ' /mpd expected 200');
+                            var xml = mpdRes.body.toString('utf8');
+                            assert.ok(xml.indexOf('<MPD ') >= 0 && xml.indexOf('<BaseURL>') >= 0, v.name + ' valid MPD XML');
 
-                        var tok = /token=([a-f0-9]+)/.exec(data.url)[1];
-                        return Promise.all([
-                            requestRaw(base + '/stream?token=' + tok + '&track=v', { Range: 'bytes=0-1023' }),
-                            requestRaw(base + '/stream?token=' + tok + '&track=a', { Range: 'bytes=0-1023' })
-                        ]).then(function (streams) {
-                            assert.strictEqual(streams[0].status, 206, v.name + ' video /stream expected 206');
-                            assert.strictEqual(streams[1].status, 206, v.name + ' audio /stream expected 206');
-                            assert.ok(streams[0].body.length > 0 && streams[1].body.length > 0, v.name + ' non-empty media chunks');
+                            var tok = /token=([a-f0-9]+)/.exec(data.url)[1];
+                            return Promise.all([
+                                requestRaw(base + '/stream?token=' + tok + '&track=v', { Range: 'bytes=0-1023' }),
+                                requestRaw(base + '/stream?token=' + tok + '&track=a', { Range: 'bytes=0-1023' })
+                            ]).then(function (streams) {
+                                assert.strictEqual(streams[0].status, 206, v.name + ' video /stream expected 206');
+                                assert.strictEqual(streams[1].status, 206, v.name + ' audio /stream expected 206');
+                                assert.ok(streams[0].body.length > 0 && streams[1].body.length > 0, v.name + ' non-empty media chunks');
 
-                            if (!v.expectCaptions) {
-                                console.log('PASS [live]', v.name, '(' + v.id + '): client=' + data.client, 'type=' + data.streamType, 'v=206(' + streams[0].body.length + 'B)', 'a=206(' + streams[1].body.length + 'B)', 'subs=' + data.subtitles.length);
-                                return;
-                            }
-                            assert.ok(data.subtitles.length > 0, v.name + ' expected subtitles');
-                            return requestRaw(data.subtitles[0].url).then(function (capRes) {
-                                assert.strictEqual(capRes.status, 200, v.name + ' /captions expected 200');
-                                var vtt = capRes.body.toString('utf8');
-                                assert.ok(vtt.indexOf('WEBVTT') === 0, v.name + ' /captions must start with WEBVTT');
-                                console.log('PASS [live]', v.name, '(' + v.id + '): client=' + data.client, 'type=' + data.streamType, 'v=206(' + streams[0].body.length + 'B)', 'a=206(' + streams[1].body.length + 'B)', 'captions=200 WEBVTT(' + capRes.body.length + 'B)');
+                                if (!v.expectCaptions) {
+                                    console.log('PASS [live]', v.name, '(' + v.id + '): client=' + data.client, 'type=' + data.streamType, 'v=206(' + streams[0].body.length + 'B)', 'a=206(' + streams[1].body.length + 'B)', 'subs=' + data.subtitles.length, dt + 'ms');
+                                    return;
+                                }
+                                assert.ok(data.subtitles.length > 0, v.name + ' expected subtitles');
+                                return requestRaw(data.subtitles[0].url).then(function (capRes) {
+                                    assert.strictEqual(capRes.status, 200, v.name + ' /captions expected 200');
+                                    var vtt = capRes.body.toString('utf8');
+                                    assert.ok(vtt.indexOf('WEBVTT') === 0, v.name + ' /captions must start with WEBVTT');
+                                    console.log('PASS [live]', v.name, '(' + v.id + '): client=' + data.client, 'type=' + data.streamType, 'v=206(' + streams[0].body.length + 'B)', 'a=206(' + streams[1].body.length + 'B)', 'captions=200 WEBVTT(' + capRes.body.length + 'B)', dt + 'ms');
+                                });
                             });
                         });
-                    });
+                    } else if (data.streamType === 'hls') {
+                        return requestRaw(data.url).then(function (hlsRes) {
+                            assert.strictEqual(hlsRes.status, 200, v.name + ' /hls expected 200');
+                            var m3u8 = hlsRes.body.toString('utf8');
+                            assert.ok(m3u8.indexOf('#EXTM3U') === 0, v.name + ' valid HLS manifest');
+                            assert.ok(m3u8.indexOf('googlevideo.com') < 0, v.name + ' rewritten HLS must not leak googlevideo URLs');
+                            console.log('PASS [live]', v.name, '(' + v.id + '): client=' + data.client, 'type=hls', 'manifest=' + m3u8.length + 'B', dt + 'ms');
+                        });
+                    } else {
+                        return requestRaw(data.url, { Range: 'bytes=0-1023' }).then(function (mp4Res) {
+                            assert.ok(mp4Res.status === 206 || mp4Res.status === 200, v.name + ' /stream mp4 expected 200/206');
+                            assert.ok(mp4Res.body.length > 0);
+                            console.log('PASS [live]', v.name, '(' + v.id + '): client=' + data.client, 'type=mp4', 'bytes=' + mp4Res.body.length, dt + 'ms');
+                        });
+                    }
                 });
             });
         });
 
         return p.then(function () {
+            return new Promise(function (resolve, reject) {
+                proxy.extractor.syncProfiles(function (err, synced) {
+                    if (err) { reject(err); return; }
+                    assert.ok(Array.isArray(synced) && synced.length >= 3, 'live dev Kotlin profile sync >= 3 clients');
+                    assert.strictEqual(synced[0].key, 'visionos');
+                    assert.strictEqual(proxy.extractor.getStatus().lastProfileSyncOk, true, 'lastProfileSyncOk must be true');
+                    console.log('PASS [live] syncProfiles from dev branch:', synced.map(function (c) { return c.key; }).join(', '));
+                    resolve();
+                });
+            });
+        }).then(function () {
             return requestRaw(base + '/health').then(function (hRes) {
                 assert.strictEqual(hRes.status, 200);
                 var h = JSON.parse(hRes.body.toString('utf8'));
-                console.log('PASS [live] /health:', JSON.stringify(h));
+                assert.strictEqual(h.rateLimited, false, 'live smoke must finish with rateLimited=false');
+                assert.strictEqual(h.errors, 0, 'live smoke must finish with errors=0');
+                console.log('PASS [live] success rate ' + okCount + '/' + okTotal + ' | /health:', JSON.stringify(h));
                 return proxy.close();
             });
         }, function (err) {

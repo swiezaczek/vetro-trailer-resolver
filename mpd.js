@@ -65,17 +65,20 @@ function buildMpd(opts) {
     var aSetExtra = '';
     if (a.lang) aSetExtra += ' lang="' + escapeXml(a.lang) + '"';
 
+    var vMimeBase = String(v.mimeType || 'video/mp4').split(';')[0].replace(/^\s+|\s+$/g, '') || 'video/mp4';
+    var aMimeBase = String(a.mimeType || 'audio/mp4').split(';')[0].replace(/^\s+|\s+$/g, '') || 'audio/mp4';
+
     var lines = [
         '<?xml version="1.0" encoding="UTF-8"?>',
         '<MPD xmlns="urn:mpeg:dash:schema:mpd:2011" type="static" mediaPresentationDuration="' + escapeXml(dur) + '" minBufferTime="PT1.5S" profiles="urn:mpeg:dash:profile:isoff-on-demand:2011">',
         '  <Period id="0" duration="' + escapeXml(dur) + '">',
-        '    <AdaptationSet id="0" mimeType="video/mp4" contentType="video" subsegmentAlignment="true" subsegmentStartsWithSAP="1">',
+        '    <AdaptationSet id="0" mimeType="' + escapeXml(vMimeBase) + '" contentType="video" subsegmentAlignment="true" subsegmentStartsWithSAP="1">',
         '      <Representation ' + vAttrs + '>',
         '        <BaseURL>' + escapeXml(vUrl) + '</BaseURL>',
         '        ' + buildRepresentationRangeXml(v),
         '      </Representation>',
         '    </AdaptationSet>',
-        '    <AdaptationSet id="1" mimeType="audio/mp4" contentType="audio"' + aSetExtra + ' subsegmentAlignment="true" subsegmentStartsWithSAP="1">',
+        '    <AdaptationSet id="1" mimeType="' + escapeXml(aMimeBase) + '" contentType="audio"' + aSetExtra + ' subsegmentAlignment="true" subsegmentStartsWithSAP="1">',
         '      <Representation ' + aAttrs + '>',
         '        <BaseURL>' + escapeXml(aUrl) + '</BaseURL>',
         '        ' + buildRepresentationRangeXml(a),
