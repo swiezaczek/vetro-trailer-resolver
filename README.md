@@ -1,6 +1,6 @@
 # Trailer Resolver
 
-A Vetro Shard that runs a self-only local HTTP resolver (`http://127.0.0.1:8102` on Tizen 8 and older, or self-only LAN mode on port `8102` for Tizen 9+) for ad-free direct trailer streams (MPEG-DASH, HLS, and progressive MP4) with WebVTT captions, paired with [NuvioTVSmart (`build/samsung-vetro`)](https://github.com/swiezaczek/NuvioTVSmart-by-Swiezaczek/tree/build/samsung-vetro).
+A Vetro Shard for NuvioTVSmart that runs a self-only local HTTP resolver (`http://127.0.0.1:8102` on Tizen 8 and older, or self-only LAN mode on port `8102` for Tizen 9+) for ad-free direct trailer streams (MPEG-DASH, HLS, and progressive MP4) with WebVTT captions. **Requires [NuvioTVSmart-by-Swiezaczek (`build/samsung-vetro`)](https://github.com/swiezaczek/NuvioTVSmart-by-Swiezaczek).**
 
 ## What it does
 
@@ -8,14 +8,11 @@ A Vetro Shard that runs a self-only local HTTP resolver (`http://127.0.0.1:8102`
 - Serves static MPEG-DASH manifests (`/mpd`) pairing 1080p H.264 (`avc1`) video and default-track AAC (`mp4a`, filtering out non-default dubs) over local `/stream` range-forwarding endpoints.
 - Falls back to HLS (`/hls`) or progressive MP4 (`/stream`) when adaptive pairs are unavailable.
 - Proxies WebVTT subtitle tracks (`/captions`) with proper `fmt=vtt` query normalization.
-- Exposes a status page in the Vetro dashboard (`Trailers` tab) with live enable/disable toggle, cache clear, and metrics, plus a **Trailers** card in the Vetro TV Launcher Control Center (`controlCenter`).
+- Exposes a status page in the Vetro dashboard (`Trailers` tab) with live enable/disable toggle, cache clear, and metrics.
 
 ## Controls
 
 - **Vetro Dashboard (`Vetro Shards -> Trailers`):** toggle **Enable ad-free trailer resolver (`127.0.0.1:8102`)** live (`POST toggle`, persisted as `enabled` in `config.json`), refresh live metrics, or clear the extraction cache. When disabled, `127.0.0.1:8102` stays unbound so players fall back cleanly to standard embeds.
-- **TV Launcher Control Center (`Trailers` card):**
-  - **Ad-free Trailers (`on` / `off`):** toggles the local resolver live and persists `enabled` in `config.json`.
-  - **Clear trailer cache (`<n> cached`):** clears the in-memory extraction cache and token store.
 
 ## Permissions
 
@@ -54,9 +51,9 @@ None (`permissions: []`). This Shard does not request `exec` and runs zero root 
    node pack.cjs
    node test.cjs
    ```
-   This produces `dist/trailer-resolver-0.1.0.vplugin` and validates it against Vetro's `checkBundle`.
+   This produces `dist/trailer-resolver-0.1.1.vplugin` and validates it against Vetro's `checkBundle`.
 2. In the Vetro dashboard, open **Vetro Shards -> Install from a file or develop a Shard**.
-3. Enable **Developer mode**, select `dist/trailer-resolver-0.1.0.vplugin`, and confirm.
+3. Enable **Developer mode**, select `dist/trailer-resolver-0.1.1.vplugin`, and confirm.
 4. Switch **Trailer Resolver** on. Its **Trailers** tab appears in the dashboard while running, and [NuvioTVSmart (`build/samsung-vetro`)](https://github.com/swiezaczek/NuvioTVSmart-by-Swiezaczek/tree/build/samsung-vetro) automatically discovers the local resolver (`127.0.0.1:8102` on Tizen 8 and older, or dynamic TV LAN IP port `8102` via `webapis.network.getIp()` on Tizen 9+).
 
 ### From a signed Catalog (if published)

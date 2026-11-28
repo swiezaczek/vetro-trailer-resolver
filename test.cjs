@@ -441,7 +441,7 @@ function runUnitTests() {
     }).then(function () {
         console.log('PASS [unit] /stream Range 206 forwarding & upstream abort on client close');
 
-        // 9. Plugin lifecycle (start / route / toggle / card / stop without EADDRINUSE) + PluginHost install/enable/card/disable
+        // 9. Plugin lifecycle (start / route / toggle / stop without EADDRINUSE) + PluginHost install/enable/disable
         var tmpHostDir = fs.mkdtempSync(path.join(require('os').tmpdir(), 'vetro-tr-test-'));
         var persistedCfg = { port: 18102 };
         var cfgHandle = {
@@ -494,38 +494,9 @@ function runUnitTests() {
             assert.strictEqual(JSON.parse(rClr.body).ok, true);
 
             assert.strictEqual(inst.route({ method: 'GET' }, fakeRes(), 'nonexistent'), false);
-
-            // Test card() and cardSelect('toggle' | 'clear')
-            var c1 = inst.card();
-            assert.strictEqual(c1.choosable, true);
-            assert.strictEqual(c1.note, '127.0.0.1:18102');
-            assert.strictEqual(c1.rows.length, 2);
-            assert.strictEqual(c1.rows[0].id, 'toggle');
-            assert.strictEqual(c1.rows[0].value, 'on');
-            assert.strictEqual(c1.rows[0].ticked, false);
-            assert.strictEqual(c1.rows[1].id, 'clear');
-            assert.strictEqual(c1.rows[1].ticked, false);
-
-            return Promise.resolve(inst.cardSelect('clear')).then(function (csClr) {
-                assert.strictEqual(csClr.ok, true);
-                assert.strictEqual(csClr.note, 'Cache cleared');
-                assert.strictEqual(csClr.rows[1].value, '0 cached');
-                return inst.cardSelect('toggle');
-            }).then(function (csOff) {
-                assert.strictEqual(csOff.ok, true);
-                assert.strictEqual(csOff.note, 'Resolver off');
-                assert.strictEqual(csOff.rows[0].value, 'off');
-                assert.strictEqual(persistedCfg.enabled, false);
-                assert.strictEqual(inst.status().listening, false);
-                assert.strictEqual(inst.card().note, 'Disabled');
-                return inst.cardSelect('toggle');
-            }).then(function (csOn) {
-                assert.strictEqual(csOn.ok, true);
-                assert.strictEqual(csOn.note, 'Resolver on');
-                assert.strictEqual(csOn.rows[0].value, 'on');
-                assert.strictEqual(persistedCfg.enabled, true);
-                assert.strictEqual(inst.status().listening, true);
-            });
+            assert.strictEqual(inst.card, undefined);
+            assert.strictEqual(inst.cardSelect, undefined);
+            return Promise.resolve();
         }).then(function () {
             // Test POST toggle -> false, then true
             return new Promise(function (resolve) {
@@ -584,11 +555,10 @@ function runUnitTests() {
                 assert.strictEqual(instDisabled.status().running, true);
                 assert.strictEqual(instDisabled.status().enabled, false);
                 assert.strictEqual(instDisabled.status().listening, false);
-                assert.strictEqual(instDisabled.card().note, 'Disabled');
                 return instDisabled.stop();
             });
         }).then(function () {
-            // Test real PluginHost install -> enable -> cardOf -> selectCard -> disable
+            // Test real PluginHost install -> enable -> no Control Center card -> disable
             var host = new pluginHost.PluginHost({ dir: tmpHostDir, external: false });
             var stateFile = path.join(tmpHostDir, 'plugins.json');
             fs.writeFileSync(stateFile, JSON.stringify({ enabled: {}, suspended: false, developer: true, trust: {} }));
@@ -597,25 +567,10 @@ function runUnitTests() {
             assert.strictEqual(installed.id, 'trailer-resolver');
             var enabledRes = host.setEnabled('trailer-resolver', true);
             assert.strictEqual(enabledRes.state, 'running');
-            // Put plugin config on non-default port for clean test isolation, or wait: setEnabled already started on 8102 if free.
             var cardsList = host.cards();
-            assert.ok(cardsList.some(function (c) { return c.plugin === 'trailer-resolver' && c.label === 'Trailers'; }), 'PluginHost cards() lists trailer-resolver');
-            return host.cardOf('trailer-resolver').then(function (c) {
-                assert.strictEqual(c.ok, true);
-                assert.strictEqual(c.label, 'Trailers');
-                assert.strictEqual(c.rows[0].id, 'toggle');
-                return host.selectCard('trailer-resolver', 'toggle');
-            }).then(function (sel1) {
-                assert.strictEqual(sel1.ok, true);
-                assert.strictEqual(sel1.note, 'Resolver off');
-                assert.strictEqual(sel1.card.rows[0].value, 'off');
-                return host.selectCard('trailer-resolver', 'clear');
-            }).then(function (sel2) {
-                assert.strictEqual(sel2.ok, true);
-                assert.strictEqual(sel2.note, 'Cache cleared');
-                assert.strictEqual(host.setEnabled('trailer-resolver', false).state, 'stopped');
-                return host.stop();
-            }).then(function () {
+            assert.ok(!cardsList.some(function (c) { return c.plugin === 'trailer-resolver'; }), 'PluginHost cards() must not list trailer-resolver');
+            assert.strictEqual(host.setEnabled('trailer-resolver', false).state, 'stopped');
+            return host.stop().then(function () {
                 fs.rmSync(tmpHostDir, { recursive: true, force: true });
             });
         }).then(function () {

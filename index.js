@@ -7,7 +7,7 @@ var extractorLib = require('./extractor.js');
 var proxyLib = require('./proxy.js');
 
 var DEFAULT_PORT = 8102;
-var VERSION = '0.1.0';
+var VERSION = '0.1.1';
 var MAX_BODY = 2048;
 
 var PAGE = '<!doctype html><meta charset="utf-8"><meta name="color-scheme" content="light dark">' +
@@ -20,7 +20,7 @@ var PAGE = '<!doctype html><meta charset="utf-8"><meta name="color-scheme" conte
     'td{padding:5px 10px 5px 0;vertical-align:top;border-bottom:1px solid rgba(128,128,128,.2)}' +
     'td:first-child{opacity:.7;white-space:nowrap;width:140px}#msg{min-height:1.4em;margin:8px 0}' +
     '.err{color:#c0392b}code{font-family:monospace;font-size:13px}</style>' +
-    '<body><h2>Trailer Resolver</h2><div class="sub">Local resolver for ad-free direct trailer streams (DASH / HLS / MP4 + WebVTT).</div>' +
+    '<body><h2>Trailer Resolver</h2><div class="sub">Ad-free direct trailer stream resolver for NuvioTVSmart (DASH / HLS / MP4 + WebVTT). Requires <a href="https://github.com/swiezaczek/NuvioTVSmart-by-Swiezaczek" target="_blank" rel="noopener noreferrer">github.com/swiezaczek/NuvioTVSmart-by-Swiezaczek</a>.</div>' +
     '<label class="sw"><input type="checkbox" id="enabled"><span><b>Enable ad-free trailer resolver (local port 8102)</b><br>' +
     'When switched off, the local port is closed and players fall back to standard embeds.</span></label>' +
     '<div class="row"><button id="refresh">Refresh</button><button id="clear">Clear Cache</button></div>' +
@@ -213,20 +213,6 @@ module.exports = function (ctx) {
         });
     }
 
-    function buildCardRows() {
-        var s = proxy.stats();
-        return [
-            { id: 'toggle', label: 'Ad-free Trailers', value: enabled ? 'on' : 'off', ticked: false },
-            { id: 'clear', label: 'Clear trailer cache', value: String(s.cacheSize || 0) + ' cached', ticked: false }
-        ];
-    }
-
-    function buildCardNote() {
-        var s = proxy.stats();
-        if (!enabled) return 'Disabled';
-        return s.listening ? (s.host + ':' + s.port + (mode === 'lan' ? ' (lan)' : '')) : 'Starting';
-    }
-
     return {
         start: function () {
             running = true;
@@ -254,58 +240,6 @@ module.exports = function (ctx) {
 
         status: function () {
             return snapshot();
-        },
-
-        card: function () {
-            try {
-                return {
-                    rows: buildCardRows(),
-                    note: buildCardNote(),
-                    choosable: true
-                };
-            } catch (e) {
-                return { rows: [], note: 'Unavailable', choosable: false };
-            }
-        },
-
-        cardSelect: function (rowId) {
-            try {
-                if (rowId === 'toggle') {
-                    return setEnabledLive(!enabled).then(function (r) {
-                        var note = r.ok ? (enabled ? 'Resolver on' : 'Resolver off') : String(r.error || 'Toggle failed').slice(0, 80);
-                        return {
-                            ok: !!r.ok,
-                            rows: buildCardRows(),
-                            note: note
-                        };
-                    }, function (err) {
-                        return {
-                            ok: false,
-                            rows: buildCardRows(),
-                            note: String(err && err.message || err || 'Toggle failed').slice(0, 80)
-                        };
-                    });
-                }
-                if (rowId === 'clear') {
-                    proxy.clearCache();
-                    return {
-                        ok: true,
-                        rows: buildCardRows(),
-                        note: 'Cache cleared'
-                    };
-                }
-                return {
-                    ok: false,
-                    rows: buildCardRows(),
-                    note: 'Unknown action'
-                };
-            } catch (e) {
-                return {
-                    ok: false,
-                    rows: [],
-                    note: String(e && e.message || e || 'Action failed').slice(0, 80)
-                };
-            }
         },
 
         route: function (req, res, sub) {
