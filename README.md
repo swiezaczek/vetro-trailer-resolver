@@ -1,6 +1,6 @@
 # Trailer Resolver
 
-A Vetro Shard for NuvioTVSmart that runs a self-only local HTTP resolver (`http://127.0.0.1:8102` on Tizen 8 and older, or self-only LAN mode on port `8102` for Tizen 9+) for ad-free direct trailer streams (MPEG-DASH, HLS, and progressive MP4) with WebVTT captions. **Requires [NuvioTVSmart-by-Swiezaczek (`build/samsung-vetro`)](https://github.com/swiezaczek/NuvioTVSmart-by-Swiezaczek).**
+A Vetro Shard for NuvioTVSmart that runs a self-only local HTTP resolver (`http://127.0.0.1:8102` on Tizen 8 and older, or self-only LAN mode on port `8102` for Tizen 9+) for ad-free direct trailer streams (MPEG-DASH, HLS, and progressive MP4) with WebVTT captions, removing both ads and the YouTube player UI in trailers. **Requires [NuvioTVSmart-by-Swiezaczek (`build/samsung-vetro`)](https://github.com/swiezaczek/NuvioTVSmart-by-Swiezaczek).**
 
 ## What it does
 

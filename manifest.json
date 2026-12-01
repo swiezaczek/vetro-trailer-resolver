@@ -1,11 +1,11 @@
 {
   "id": "trailer-resolver",
   "name": "Trailer Resolver",
-  "version": "0.1.2",
+  "version": "0.1.3",
   "apiVersion": 1,
   "permissions": [],
   "main": "index.js",
-  "description": "Ad-free trailer stream resolver for NuvioTVSmart (requires https://github.com/swiezaczek/NuvioTVSmart-by-Swiezaczek).",
+  "description": "Ad-free trailer stream resolver without YouTube player UI (requires https://github.com/swiezaczek/NuvioTVSmart-by-Swiezaczek).",
   "ui": {
     "label": "Trailers"
   }
