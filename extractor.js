@@ -32,6 +32,8 @@ var CACHE_EXPIRE_SAFETY_MS = 10 * 60 * 1000;
 var REQUEST_TIMEOUT_MS = 15 * 1000;
 var PROBE_TIMEOUT_MS = 2 * 1000;
 var MAX_REDIRECTS = 5;
+var MAX_CONCURRENT_EXTRACTIONS = 4;
+var MAX_QUEUED_EXTRACTIONS = 16;
 var BACKOFF_MS = [60 * 1000, 2 * 60 * 1000, 4 * 60 * 1000, 8 * 60 * 1000, 15 * 60 * 1000];
 
 var DEFAULT_CLIENTS = [
@@ -724,6 +726,8 @@ function httpRequest(opts, bodyStr, cb) {
     };
 
     var done = false;
+    var childAbort = null;
+    var activeRes = null;
     function finish(err, res) {
         if (done) return;
         done = true;
@@ -731,6 +735,11 @@ function httpRequest(opts, bodyStr, cb) {
     }
 
     var req = transport.request(reqOpts, function (res) {
+        activeRes = res;
+        if (done) {
+            try { res.destroy(); } catch (e) { /* ignore */ }
+            return;
+        }
         var status = res.statusCode || 0;
         var loc = res.headers && res.headers.location;
         var redirectsLeft = typeof opts.redirectsLeft === 'number' ? opts.redirectsLeft : MAX_REDIRECTS;
@@ -745,7 +754,7 @@ function httpRequest(opts, bodyStr, cb) {
                 timeoutMs: opts.timeoutMs,
                 probeOnly: !!opts.probeOnly
             };
-            httpRequest(nextOpts, status === 303 ? null : bodyStr, finish);
+            childAbort = httpRequest(nextOpts, status === 303 ? null : bodyStr, finish);
             return;
         }
         if (opts.probeOnly) {
@@ -789,6 +798,18 @@ function httpRequest(opts, bodyStr, cb) {
     });
     if (buf !== null) req.write(buf);
     req.end();
+
+    return function abortRequest() {
+        if (done) return;
+        done = true;
+        try { req.abort(); } catch (e) { /* ignore */ }
+        if (activeRes) {
+            try { activeRes.destroy(); } catch (e) { /* ignore */ }
+        }
+        if (typeof childAbort === 'function') {
+            try { childAbort(); } catch (e) { /* ignore */ }
+        }
+    };
 }
 
 function buildCdnProbeCandidates(rawUrl) {
@@ -841,6 +862,13 @@ function createExtractor(opts) {
     var cache = Object.create(null);
     var cacheOrder = [];
     var inFlight = Object.create(null);
+    var inFlightCancelChecks = Object.create(null);
+    var maxConcurrent = typeof opts.maxConcurrent === 'number' && opts.maxConcurrent > 0
+        ? Math.floor(opts.maxConcurrent) : MAX_CONCURRENT_EXTRACTIONS;
+    var maxQueued = typeof opts.maxQueued === 'number' && opts.maxQueued >= 0
+        ? Math.floor(opts.maxQueued) : MAX_QUEUED_EXTRACTIONS;
+    var activeExtractions = 0;
+    var extractWaitQueue = [];
 
     var stats = { hits: 0, misses: 0, errors: 0 };
     var syncTimer = null;
@@ -1114,9 +1142,19 @@ function createExtractor(opts) {
         var p = new Promise(function (resolve) {
             var settled = false;
             var pending = candidates.length;
+            var aborts = [];
+            function abortOthers() {
+                for (var a = 0; a < aborts.length; a++) {
+                    if (typeof aborts[a] === 'function') {
+                        try { aborts[a](); } catch (e) { /* ignore */ }
+                    }
+                }
+                aborts = [];
+            }
             var timer = setTimeout(function () {
                 if (settled) return;
                 settled = true;
+                abortOthers();
                 resolve(null);
             }, PROBE_TIMEOUT_MS);
             if (timer.unref) timer.unref();
@@ -1125,12 +1163,14 @@ function createExtractor(opts) {
                 if (settled) return;
                 settled = true;
                 clearTimeout(timer);
+                abortOthers();
                 resolve(winner);
             }
 
             for (var i = 0; i < candidates.length; i++) {
+                if (settled) break;
                 (function (candidateUrl) {
-                    httpFn({
+                    var abortFn = httpFn({
                         url: candidateUrl,
                         method: 'GET',
                         headers: {
@@ -1150,6 +1190,13 @@ function createExtractor(opts) {
                         pending--;
                         if (pending <= 0) done(null);
                     });
+                    if (typeof abortFn === 'function') {
+                        if (settled) {
+                            try { abortFn(); } catch (e) { /* ignore */ }
+                        } else {
+                            aborts.push(abortFn);
+                        }
+                    }
                 })(candidates[i]);
             }
         });
@@ -1213,7 +1260,7 @@ function createExtractor(opts) {
             bag.progressives.length > 0;
     }
 
-    function tryPickAdaptive(ytId, bag, maxHeight, onlyTizenPreferred, probeMemo) {
+    function tryPickAdaptive(ytId, bag, maxHeight, onlyTizenPreferred, probeMemo, isCancelledFn) {
         var videos = [];
         for (var i = 0; i < bag.adaptiveVideos.length; i++) {
             var v = bag.adaptiveVideos[i];
@@ -1230,9 +1277,11 @@ function createExtractor(opts) {
         var idx = 0;
 
         function nextVideo() {
+            if (typeof isCancelledFn === 'function' && isCancelledFn()) return Promise.resolve(null);
             if (idx >= maxTry) return Promise.resolve(null);
             var vCand = capped[idx++];
             return resolveReachableUrl(vCand.url, vCand.userAgent, probeMemo).then(function (vUrl) {
+                if (typeof isCancelledFn === 'function' && isCancelledFn()) return null;
                 if (!vUrl) return nextVideo();
                 var sortedAudios = audios.slice().sort(function (a, b) {
                     return compareAudioCandidates(a, b, vCand._client);
@@ -1241,9 +1290,11 @@ function createExtractor(opts) {
                 var aIdx = 0;
 
                 function nextAudio() {
+                    if (typeof isCancelledFn === 'function' && isCancelledFn()) return Promise.resolve(null);
                     if (aIdx >= aMaxTry) return nextVideo();
                     var aCand = sortedAudios[aIdx++];
                     return resolveReachableUrl(aCand.url, aCand.userAgent, probeMemo).then(function (aUrl) {
+                        if (typeof isCancelledFn === 'function' && isCancelledFn()) return null;
                         if (!aUrl) return nextAudio();
                         var vOut = stripInternalCandidate(vCand);
                         var aOut = stripInternalCandidate(aCand);
@@ -1319,14 +1370,17 @@ function createExtractor(opts) {
         });
     }
 
-    function pickBestPlaybackFromBag(ytId, bag, maxHeight, probeMemo) {
-        return tryPickAdaptive(ytId, bag, maxHeight, true, probeMemo).then(function (dashAvc) {
+    function pickBestPlaybackFromBag(ytId, bag, maxHeight, probeMemo, isCancelledFn) {
+        if (typeof isCancelledFn === 'function' && isCancelledFn()) return Promise.resolve(null);
+        return tryPickAdaptive(ytId, bag, maxHeight, true, probeMemo, isCancelledFn).then(function (dashAvc) {
+            if (typeof isCancelledFn === 'function' && isCancelledFn()) return null;
             if (dashAvc) return dashAvc;
             var hls = tryPickHls(ytId, bag);
             if (hls) return hls;
             return tryPickProgressive(ytId, bag, maxHeight, probeMemo).then(function (mp4) {
+                if (typeof isCancelledFn === 'function' && isCancelledFn()) return null;
                 if (mp4) return mp4;
-                return tryPickAdaptive(ytId, bag, maxHeight, false, probeMemo);
+                return tryPickAdaptive(ytId, bag, maxHeight, false, probeMemo, isCancelledFn);
             });
         });
     }
@@ -1377,7 +1431,7 @@ function createExtractor(opts) {
         return expiresAt;
     }
 
-    function runClientsOnce(ytId, watchCfg, maxHeight) {
+    function runClientsOnce(ytId, watchCfg, maxHeight, isCancelledFn) {
         var ordered = getOrderedClients();
         var idx = 0;
         var bag = {
@@ -1396,7 +1450,20 @@ function createExtractor(opts) {
         var lastReason = 'no_streams';
         var lastError = 'No playable streams found';
 
+        function cancelledResult() {
+            return {
+                ok: false,
+                clientAborted: true,
+                retryable: true,
+                reason: 'client_aborted',
+                error: 'Client disconnected during extraction'
+            };
+        }
+
         function finishAllClients() {
+            if (typeof isCancelledFn === 'function' && isCancelledFn()) {
+                return Promise.resolve(cancelledResult());
+            }
             if (!hasAnyStreams(bag)) {
                 if (botCheckCount > 0) {
                     return Promise.resolve({
@@ -1424,7 +1491,10 @@ function createExtractor(opts) {
                     error: lastError
                 });
             }
-            return pickBestPlaybackFromBag(ytId, bag, maxHeight, probeMemo).then(function (picked) {
+            return pickBestPlaybackFromBag(ytId, bag, maxHeight, probeMemo, isCancelledFn).then(function (picked) {
+                if (typeof isCancelledFn === 'function' && isCancelledFn()) {
+                    return cancelledResult();
+                }
                 if (picked) return picked;
                 return {
                     ok: false,
@@ -1437,11 +1507,17 @@ function createExtractor(opts) {
         }
 
         function next() {
+            if (typeof isCancelledFn === 'function' && isCancelledFn()) {
+                return Promise.resolve(cancelledResult());
+            }
             if (idx >= ordered.length) {
                 return finishAllClients();
             }
             var client = ordered[idx++];
             return callPlayerClient(ytId, client, watchCfg).then(function (resp) {
+                if (typeof isCancelledFn === 'function' && isCancelledFn()) {
+                    return cancelledResult();
+                }
                 if (resp.rateLimited) {
                     return { ok: false, rateLimited: true, retryable: true, reason: 'rate_limited', error: 'HTTP 429' };
                 }
@@ -1458,7 +1534,10 @@ function createExtractor(opts) {
                 collectClientStreams(client, resp.data, bag);
 
                 if (hasPreferredAdaptiveCoverage(bag)) {
-                    return tryPickAdaptive(ytId, bag, maxHeight, true, probeMemo).then(function (picked) {
+                    return tryPickAdaptive(ytId, bag, maxHeight, true, probeMemo, isCancelledFn).then(function (picked) {
+                        if (typeof isCancelledFn === 'function' && isCancelledFn()) {
+                            return cancelledResult();
+                        }
                         if (picked) return picked;
                         return next();
                     });
@@ -1515,68 +1594,188 @@ function createExtractor(opts) {
         }
         stats.misses++;
 
+        var isCancelledFn = typeof reqOpts.isCancelled === 'function' ? reqOpts.isCancelled : null;
+
         if (inFlight[cacheKey]) {
+            if (Array.isArray(inFlightCancelChecks[cacheKey])) {
+                inFlightCancelChecks[cacheKey].push(isCancelledFn);
+            }
             return inFlight[cacheKey].then(function (res) {
                 if (!res.ok) return res;
                 return formatResultForLang(res, lang, res._expiresAt);
             });
         }
 
-        var job = fetchWatchConfig(ytId, false).then(function (watchCfg) {
-            if (watchCfg.rateLimited) {
-                return { ok: false, rateLimited: true, retryable: true, reason: 'rate_limited', error: 'Watch page HTTP 429' };
+        inFlightCancelChecks[cacheKey] = [isCancelledFn];
+
+        function areAllWaitersCancelled() {
+            var checks = inFlightCancelChecks[cacheKey];
+            if (!Array.isArray(checks) || !checks.length) return false;
+            for (var c = 0; c < checks.length; c++) {
+                if (typeof checks[c] !== 'function' || !checks[c]()) return false;
             }
-            return runClientsOnce(ytId, watchCfg, maxHeight).then(function (attempt) {
-                if (!attempt.ok && attempt.staleConfig) {
-                    cachedWatchConfig = null;
-                    return fetchWatchConfig(ytId, true).then(function (freshCfg) {
-                        if (freshCfg.rateLimited) {
-                            return { ok: false, rateLimited: true, retryable: true, reason: 'rate_limited', error: 'Watch page HTTP 429' };
-                        }
-                        return runClientsOnce(ytId, freshCfg, maxHeight);
-                    });
+            return true;
+        }
+
+        function cleanupInFlight() {
+            delete inFlight[cacheKey];
+            delete inFlightCancelChecks[cacheKey];
+        }
+
+        function pruneCancelledQueueEntries() {
+            var remaining = [];
+            for (var q = 0; q < extractWaitQueue.length; q++) {
+                var item = extractWaitQueue[q];
+                if (item && typeof item.isCancelled === 'function' && item.isCancelled()) {
+                    item.wake('cancelled');
+                } else {
+                    remaining.push(item);
                 }
-                return attempt;
+            }
+            extractWaitQueue = remaining;
+        }
+
+        function acquireExtractSlot() {
+            if (activeExtractions < maxConcurrent) {
+                activeExtractions++;
+                return Promise.resolve('acquired');
+            }
+            pruneCancelledQueueEntries();
+            if (extractWaitQueue.length >= maxQueued) {
+                return Promise.resolve('busy');
+            }
+            return new Promise(function (resolve) {
+                extractWaitQueue.push({
+                    wake: resolve,
+                    isCancelled: areAllWaitersCancelled
+                });
             });
-        }).then(function (finalRes) {
-            delete inFlight[cacheKey];
-            if (finalRes.ok) {
-                lastWorkingKey = finalRes.client;
-                recordSuccess();
-                var expiresAt = putCached(cacheKey, finalRes, finalRes.urlsToCheck);
-                var stored = clonePlain(finalRes);
-                stored._expiresAt = expiresAt;
-                return stored;
+        }
+
+        function releaseExtractSlot() {
+            while (extractWaitQueue.length > 0) {
+                var nextItem = extractWaitQueue.shift();
+                if (nextItem && typeof nextItem.isCancelled === 'function' && nextItem.isCancelled()) {
+                    nextItem.wake('cancelled');
+                    continue;
+                }
+                if (nextItem && typeof nextItem.wake === 'function') {
+                    nextItem.wake('acquired');
+                    return;
+                }
             }
-            var isRate = !!finalRes.rateLimited;
-            var isRetryable = isRate || !!finalRes.retryable;
-            if (isRate) {
-                tripRateLimit(finalRes.error || 'HTTP 429');
+            if (activeExtractions > 0) activeExtractions--;
+        }
+
+        var job = acquireExtractSlot().then(function (slotStatus) {
+            if (slotStatus === 'busy') {
+                cleanupInFlight();
+                return {
+                    ok: false,
+                    fallback: true,
+                    retryable: true,
+                    reason: 'busy',
+                    error: 'Too many concurrent trailer extractions'
+                };
             }
-            if (isRetryable) {
+            if (slotStatus === 'cancelled') {
+                cleanupInFlight();
+                return {
+                    ok: false,
+                    fallback: true,
+                    retryable: true,
+                    reason: 'client_aborted',
+                    error: 'Client disconnected before extraction started'
+                };
+            }
+            if (areAllWaitersCancelled()) {
+                cleanupInFlight();
+                releaseExtractSlot();
+                return {
+                    ok: false,
+                    fallback: true,
+                    retryable: true,
+                    reason: 'client_aborted',
+                    error: 'Client disconnected before extraction started'
+                };
+            }
+            return fetchWatchConfig(ytId, false).then(function (watchCfg) {
+                if (areAllWaitersCancelled()) {
+                    return {
+                        ok: false,
+                        clientAborted: true,
+                        retryable: true,
+                        reason: 'client_aborted',
+                        error: 'Client disconnected during extraction'
+                    };
+                }
+                if (watchCfg.rateLimited) {
+                    return { ok: false, rateLimited: true, retryable: true, reason: 'rate_limited', error: 'Watch page HTTP 429' };
+                }
+                return runClientsOnce(ytId, watchCfg, maxHeight, areAllWaitersCancelled).then(function (attempt) {
+                    if (!attempt.ok && attempt.staleConfig && !areAllWaitersCancelled()) {
+                        cachedWatchConfig = null;
+                        return fetchWatchConfig(ytId, true).then(function (freshCfg) {
+                            if (areAllWaitersCancelled()) {
+                                return {
+                                    ok: false,
+                                    clientAborted: true,
+                                    retryable: true,
+                                    reason: 'client_aborted',
+                                    error: 'Client disconnected during extraction'
+                                };
+                            }
+                            if (freshCfg.rateLimited) {
+                                return { ok: false, rateLimited: true, retryable: true, reason: 'rate_limited', error: 'Watch page HTTP 429' };
+                            }
+                            return runClientsOnce(ytId, freshCfg, maxHeight, areAllWaitersCancelled);
+                        });
+                    }
+                    return attempt;
+                });
+            }).then(function (finalRes) {
+                cleanupInFlight();
+                releaseExtractSlot();
+                if (finalRes.ok) {
+                    lastWorkingKey = finalRes.client;
+                    recordSuccess();
+                    var expiresAt = putCached(cacheKey, finalRes, finalRes.urlsToCheck);
+                    var stored = clonePlain(finalRes);
+                    stored._expiresAt = expiresAt;
+                    return stored;
+                }
+                var isAborted = !!finalRes.clientAborted || finalRes.reason === 'client_aborted';
+                var isRate = !!finalRes.rateLimited;
+                var isRetryable = isRate || !!finalRes.retryable;
+                if (isRate) {
+                    tripRateLimit(finalRes.error || 'HTTP 429');
+                }
+                if (isRetryable && !isAborted) {
+                    stats.errors++;
+                }
+                var failOut = {
+                    ok: false,
+                    fallback: true,
+                    retryable: isRetryable,
+                    reason: isRate ? 'rate_limited' : (finalRes.reason || 'extraction_failed'),
+                    error: finalRes.error || finalRes.reason || 'Extraction failed'
+                };
+                if (isRate) {
+                    failOut.retryAfterMs = Math.max(0, blockedUntil - nowFn());
+                }
+                return failOut;
+            }, function (err) {
+                cleanupInFlight();
+                releaseExtractSlot();
                 stats.errors++;
-            }
-            var failOut = {
-                ok: false,
-                fallback: true,
-                retryable: isRetryable,
-                reason: isRate ? 'rate_limited' : (finalRes.reason || 'extraction_failed'),
-                error: finalRes.error || finalRes.reason || 'Extraction failed'
-            };
-            if (isRate) {
-                failOut.retryAfterMs = Math.max(0, blockedUntil - nowFn());
-            }
-            return failOut;
-        }, function (err) {
-            delete inFlight[cacheKey];
-            stats.errors++;
-            return {
-                ok: false,
-                fallback: true,
-                retryable: true,
-                reason: 'internal_error',
-                error: String(err && err.message || err)
-            };
+                return {
+                    ok: false,
+                    fallback: true,
+                    retryable: true,
+                    reason: 'internal_error',
+                    error: String(err && err.message || err)
+                };
+            });
         });
 
         inFlight[cacheKey] = job;

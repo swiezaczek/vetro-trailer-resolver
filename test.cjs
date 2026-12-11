@@ -1088,6 +1088,201 @@ function runUnitTests() {
         });
     }).then(function () {
         console.log('PASS [unit] plugin lifecycle start -> stop -> restart (no EADDRINUSE)');
+    }).then(function () {
+        // 13. Extraction concurrency cap, cancelled queued waiter skip, shared waiter protection, and CDN probe abort
+        var activeCount = 0;
+        var maxObserved = 0;
+        var pendingCallbacks = [];
+        var probeAborts = 0;
+        var ext = extractorLib.createExtractor({
+            disableBackgroundSync: true,
+            maxConcurrent: 2,
+            maxQueued: 2,
+            httpRequest: function (opts, body, cb) {
+                if (opts.url.indexOf('youtube.com/watch') >= 0) {
+                    cb(null, { status: 200, headers: {}, body: '"INNERTUBE_API_KEY":"K","VISITOR_DATA":"V"' });
+                    return;
+                }
+                if (opts.probeOnly) {
+                    var timer = setTimeout(function () {
+                        cb(null, { status: 206, headers: {}, body: '' });
+                    }, opts.url.indexOf('rr1---') >= 0 ? 5 : 200);
+                    return function () {
+                        clearTimeout(timer);
+                        probeAborts++;
+                    };
+                }
+                activeCount++;
+                if (activeCount > maxObserved) maxObserved = activeCount;
+                pendingCallbacks.push(function () {
+                    activeCount--;
+                    cb(null, {
+                        status: 200,
+                        headers: {},
+                        body: JSON.stringify({
+                            playabilityStatus: { status: 'OK' },
+                            videoDetails: { lengthSeconds: '60' },
+                            streamingData: {
+                                adaptiveFormats: [
+                                    {
+                                        itag: 137,
+                                        mimeType: 'video/mp4; codecs="avc1.640028"',
+                                        width: 1920,
+                                        height: 1080,
+                                        fps: 24,
+                                        bitrate: 2000000,
+                                        url: 'https://rr1---sn-aaa-bbb.googlevideo.com/v?mn=sn-aaa-bbb,sn-ccc-ddd&expire=9999999999',
+                                        initRange: { start: '0', end: '100' },
+                                        indexRange: { start: '101', end: '200' }
+                                    },
+                                    {
+                                        itag: 140,
+                                        mimeType: 'audio/mp4; codecs="mp4a.40.2"',
+                                        bitrate: 128000,
+                                        url: 'https://rr1---sn-aaa-bbb.googlevideo.com/a?mn=sn-aaa-bbb,sn-ccc-ddd&expire=9999999999',
+                                        initRange: { start: '0', end: '50' },
+                                        indexRange: { start: '51', end: '100' }
+                                    }
+                                ]
+                            }
+                        })
+                    });
+                });
+            }
+        });
+
+        var q1Cancelled = false;
+        var p1 = ext.extract('concTest001');
+        var p2 = ext.extract('concTest002');
+        var p3 = ext.extract('concTest003', { isCancelled: function () { return q1Cancelled; } });
+        var p4a = ext.extract('concTest004', { isCancelled: function () { return true; } });
+        var p4b = ext.extract('concTest004', { isCancelled: function () { return false; } });
+        var pOverflow = ext.extract('concTest005');
+
+        return new Promise(function (resolve) { setTimeout(resolve, 10); }).then(function () {
+            assert.strictEqual(maxObserved, 2, 'extractor must enforce maxConcurrent=2');
+            return pOverflow;
+        }).then(function (ovRes) {
+            assert.strictEqual(ovRes.ok, false);
+            assert.strictEqual(ovRes.reason, 'busy');
+            // Client disconnects while concTest003 is still queued.
+            q1Cancelled = true;
+            // Release slots in waves until all pending complete.
+            function drain() {
+                while (pendingCallbacks.length) {
+                    var fn = pendingCallbacks.shift();
+                    fn();
+                }
+            }
+            drain();
+            return new Promise(function (resolve) { setTimeout(resolve, 30); }).then(function () {
+                drain();
+                return Promise.all([p1, p2, p3, p4a, p4b]);
+            });
+        }).then(function (results) {
+            assert.strictEqual(results[0].ok, true);
+            assert.strictEqual(results[1].ok, true);
+            assert.strictEqual(results[2].ok, false);
+            assert.strictEqual(results[2].reason, 'client_aborted', 'queued cancelled extraction must be skipped');
+            assert.strictEqual(results[3].ok, true, 'deduplicated key with live waiter must still succeed');
+            assert.strictEqual(results[4].ok, true);
+            assert.ok(probeAborts >= 1, 'losing CDN probe sockets must be aborted when winner responds');
+            console.log('PASS [unit] extraction concurrency cap, cancelled waiter skip, shared waiter protection & CDN probe abort');
+        });
+    }).then(function () {
+        // 14. Pruned cancelled queue entries do not cause false busy, sync probe winner stops probing, and mid-extraction cancel stops client loop
+        var syncProbeCalls = 0;
+        var midCancelClientCalls = 0;
+        var activeCbs = [];
+        var midCancelFlag = false;
+        var ext2 = extractorLib.createExtractor({
+            disableBackgroundSync: true,
+            maxConcurrent: 1,
+            maxQueued: 1,
+            httpRequest: function (opts, body, cb) {
+                if (opts.url.indexOf('youtube.com/watch') >= 0) {
+                    cb(null, { status: 200, headers: {}, body: '"INNERTUBE_API_KEY":"K","VISITOR_DATA":"V"' });
+                    return;
+                }
+                if (opts.probeOnly) {
+                    syncProbeCalls++;
+                    // Resolve synchronously on first candidate!
+                    cb(null, { status: 206, headers: {}, body: '' });
+                    return function () {};
+                }
+                if (body && body.indexOf('midCancel01') >= 0) {
+                    midCancelClientCalls++;
+                    // First client fails transiently; mark client disconnected before second client starts.
+                    setTimeout(function () {
+                        midCancelFlag = true;
+                        cb(null, { status: 500, headers: {}, body: '' });
+                    }, 5);
+                    return;
+                }
+                activeCbs.push(function () {
+                    cb(null, {
+                        status: 200,
+                        headers: {},
+                        body: JSON.stringify({
+                            playabilityStatus: { status: 'OK' },
+                            videoDetails: { lengthSeconds: '60' },
+                            streamingData: {
+                                adaptiveFormats: [
+                                    {
+                                        itag: 137,
+                                        mimeType: 'video/mp4; codecs="avc1.640028"',
+                                        width: 1920,
+                                        height: 1080,
+                                        fps: 24,
+                                        bitrate: 2000000,
+                                        url: 'https://rr1---sn-aaa-bbb.googlevideo.com/v?mn=sn-aaa-bbb,sn-ccc-ddd&expire=9999999999',
+                                        initRange: { start: '0', end: '100' },
+                                        indexRange: { start: '101', end: '200' }
+                                    },
+                                    {
+                                        itag: 140,
+                                        mimeType: 'audio/mp4; codecs="mp4a.40.2"',
+                                        bitrate: 128000,
+                                        url: 'https://rr1---sn-aaa-bbb.googlevideo.com/a?mn=sn-aaa-bbb,sn-ccc-ddd&expire=9999999999',
+                                        initRange: { start: '0', end: '50' },
+                                        indexRange: { start: '51', end: '100' }
+                                    }
+                                ]
+                            }
+                        })
+                    });
+                });
+            }
+        });
+
+        // Fill maxConcurrent=1 + maxQueued=1 with a cancelled queued waiter, then admit a live waiter.
+        var rActive = ext2.extract('pruneAct001');
+        var rDeadQueued = ext2.extract('pruneDead02', { isCancelled: function () { return true; } });
+        var rLiveQueued = ext2.extract('pruneLive03', { isCancelled: function () { return false; } });
+
+        return new Promise(function (resolve) { setTimeout(resolve, 10); }).then(function () {
+            assert.strictEqual(activeCbs.length, 1);
+            activeCbs.shift()();
+            return new Promise(function (resolve) { setTimeout(resolve, 20); });
+        }).then(function () {
+            assert.strictEqual(activeCbs.length, 1, 'live waiter must be admitted after dead queued entry was pruned');
+            activeCbs.shift()();
+            return Promise.all([rActive, rDeadQueued, rLiveQueued]);
+        }).then(function (resArr) {
+            assert.strictEqual(resArr[0].ok, true);
+            assert.strictEqual(resArr[1].reason, 'client_aborted');
+            assert.strictEqual(resArr[2].ok, true, 'live waiter must succeed instead of getting false busy');
+            // 2 successful extractions * 2 tracks (video+audio) * 1 sync probe each = 4 (NOT 8)
+            assert.strictEqual(syncProbeCalls, 4, 'sync CDN winner must stop loop instead of launching extra probes');
+            var errorsBefore = ext2.getStatus().errors;
+            return ext2.extract('midCancel01', { isCancelled: function () { return midCancelFlag; } }).then(function (mcRes) {
+                assert.strictEqual(mcRes.ok, false);
+                assert.strictEqual(mcRes.reason, 'client_aborted');
+                assert.strictEqual(midCancelClientCalls, 1, 'mid-extraction cancel must stop remaining client fallbacks');
+                assert.strictEqual(ext2.getStatus().errors, errorsBefore, 'client_aborted must not increment stats.errors');
+                console.log('PASS [unit] cancelled queue pruning, sync CDN probe early exit & mid-extraction cancellation');
+            });
+        });
     });
 }
 

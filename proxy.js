@@ -566,8 +566,18 @@ function createProxy(opts) {
             var maxH = query.maxHeight ? parseInt(String(query.maxHeight), 10) : 1080;
             if (!isFinite(maxH) || maxH <= 0) maxH = 1080;
             var base = requestBaseUrl(req);
+            var clientGone = false;
+            var markClientGone = function () { clientGone = true; };
+            req.on('aborted', markClientGone);
+            res.on('close', function () {
+                if (!(res.writableEnded || res.finished)) clientGone = true;
+            });
 
-            extractor.extract(ytId, { lang: lang, maxHeight: maxH }).then(function (result) {
+            extractor.extract(ytId, {
+                lang: lang,
+                maxHeight: maxH,
+                isCancelled: function () { return clientGone; }
+            }).then(function (result) {
                 if (res.writableEnded || res.finished) return;
                 if (!result || !result.ok) {
                     var reason = result && result.reason ? result.reason : 'extraction_failed';
