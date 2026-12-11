@@ -1,0 +1,4 @@
+node_modules/
+dist/*.vplugin
+clients-cache.json
+config.json
