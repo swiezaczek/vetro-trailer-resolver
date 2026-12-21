@@ -858,21 +858,27 @@ function runUnitTests() {
                 }).then(function (tr200) {
                     assert.strictEqual(tr200.status, 200);
                     var body = JSON.parse(tr200.body.toString('utf8'));
-                    assert.ok(body.url.indexOf('http://192.168.1.50:' + port + '/mpd?token=') === 0, 'trailer url uses validated TV LAN Host');
+                    assert.ok(body.url.indexOf('http://192.168.1.50:' + port + '/manifest.mpd?token=') === 0, 'trailer url uses validated TV LAN Host and a .mpd path (Tizen 9)');
                     assert.ok(body.subtitles[0].url.indexOf('http://192.168.1.50:' + port + '/captions?token=') === 0, 'subtitle url uses validated TV LAN Host');
                     var tok = /token=([a-f0-9]+)/.exec(body.url)[1];
-                    return requestRaw(baseLocal + '/mpd?token=' + tok, { Host: '192.168.1.50:' + port }).then(function (mpdRes) {
+                    return requestRaw(baseLocal + '/manifest.mpd?token=' + tok, { Host: '192.168.1.50:' + port }).then(function (mpdRes) {
                         assert.strictEqual(mpdRes.status, 200);
                         var xml = mpdRes.body.toString('utf8');
                         assert.ok(xml.indexOf('<BaseURL>http://192.168.1.50:' + port + '/stream?token=' + tok + '&amp;track=v</BaseURL>') >= 0);
                         assert.ok(xml.indexOf('<BaseURL>http://192.168.1.50:' + port + '/stream?token=' + tok + '&amp;track=a</BaseURL>') >= 0);
+                        // Legacy /mpd path stays served with the same manifest.
+                        return requestRaw(baseLocal + '/mpd?token=' + tok, { Host: '192.168.1.50:' + port }).then(function (legacyRes) {
+                            assert.strictEqual(legacyRes.status, 200, 'legacy /mpd still served');
+                            assert.strictEqual(legacyRes.body.toString('utf8'), xml, 'legacy /mpd returns the same manifest');
+                        });
+                    }).then(function () {
                         // 3) Spoofed Host header falls back to displayHost (zero Host-header injection)
                         return requestRaw(baseLocal + '/trailer?v=Way9Dexny3w', { Host: 'evil.attacker.example:' + port });
                     });
                 }).then(function (spoofRes) {
                     assert.strictEqual(spoofRes.status, 200);
                     var spoofBody = JSON.parse(spoofRes.body.toString('utf8'));
-                    assert.ok(spoofBody.url.indexOf('http://192.168.1.50:' + port + '/mpd?token=') === 0, 'spoofed Host falls back to displayHost');
+                    assert.ok(spoofBody.url.indexOf('http://192.168.1.50:' + port + '/manifest.mpd?token=') === 0, 'spoofed Host falls back to displayHost');
                     return lanProxy.close();
                 }, function (err) {
                     return lanProxy.close().then(function () { throw err; });
@@ -1335,7 +1341,8 @@ function runLiveSmokeTests() {
 
                     if (data.streamType === 'dash') {
                         return requestRaw(data.url).then(function (mpdRes) {
-                            assert.strictEqual(mpdRes.status, 200, v.name + ' /mpd expected 200');
+                            assert.ok(/\/manifest\.mpd\?token=/.test(data.url), v.name + ' DASH url ends in .mpd');
+                            assert.strictEqual(mpdRes.status, 200, v.name + ' /manifest.mpd expected 200');
                             var xml = mpdRes.body.toString('utf8');
                             assert.ok(xml.indexOf('<MPD ') >= 0 && xml.indexOf('<BaseURL>') >= 0, v.name + ' valid MPD XML');
 

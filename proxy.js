@@ -613,7 +613,10 @@ function createProxy(opts) {
                 });
 
                 var playUrl;
-                if (result.streamType === 'dash') playUrl = base + '/mpd?token=' + tok;
+                // Tizen 9 (S95H, T-RSMFDEUC-0090) only detects DASH from a ".mpd"
+                // path: "/mpd?token=" fails in prepare() with -26476495. "/mpd"
+                // stays served for older clients.
+                if (result.streamType === 'dash') playUrl = base + '/manifest.mpd?token=' + tok;
                 else if (result.streamType === 'hls') playUrl = base + '/hls?token=' + tok;
                 else playUrl = base + '/stream?token=' + tok + '&track=v';
 
@@ -652,7 +655,7 @@ function createProxy(opts) {
             return;
         }
 
-        if (pathname === '/mpd') {
+        if (pathname === '/mpd' || pathname === '/manifest.mpd') {
             var mpdEntry = getToken(query.token);
             if (!mpdEntry || mpdEntry.streamType !== 'dash' || !mpdEntry.video || !mpdEntry.audio) {
                 sendJson(res, 404, { ok: false, error: 'MPD token not found' });

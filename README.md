@@ -5,7 +5,7 @@ A Vetro Shard for NuvioTVSmart that runs a self-only local HTTP resolver (`http:
 ## What it does
 
 - Resolves YouTube trailer IDs or URLs via InnerTube client profiles (`VISIONOS`, `IOS`, `ANDROID`) with automatic fallback, EU consent (`SOCS`) handling, and exponential-backoff rate-limit protection.
-- Serves static MPEG-DASH manifests (`/mpd`) pairing 1080p H.264 (`avc1`) video and default-track AAC (`mp4a`, filtering out non-default dubs) over local `/stream` range-forwarding endpoints.
+- Serves static MPEG-DASH manifests (`/manifest.mpd`, legacy alias `/mpd`) pairing 1080p H.264 (`avc1`) video and default-track AAC (`mp4a`, filtering out non-default dubs) over local `/stream` range-forwarding endpoints.
 - Falls back to HLS (`/hls`) or progressive MP4 (`/stream`) when adaptive pairs are unavailable.
 - Proxies WebVTT subtitle tracks (`/captions`) with proper `fmt=vtt` query normalization.
 - Exposes a status page in the Vetro dashboard (`Trailers` tab) with live enable/disable toggle, cache clear, and metrics.
@@ -27,7 +27,8 @@ None (`permissions: []`). This Shard does not request `exec` and runs zero root 
   - Emits absolute stream/subtitle/MPD `<BaseURL>` links from a validated `requestBaseUrl(req)` (accepting `Host` only when its hostname is `127.0.0.1`, `localhost`, or one of the TV's own addresses and its port matches the bound port).
   - `GET /health`
   - `GET /trailer?v=<id>&youtube_url=<url>&lang=<lang>&maxHeight=<1080>`
-  - `GET /mpd?token=<tok>`
+  - `GET /manifest.mpd?token=<tok>` (returned by `/trailer`; the `.mpd` path is required by the Tizen 9 player, which fails `prepare()` with `-26476495` on `/mpd?token=`)
+  - `GET /mpd?token=<tok>` (legacy alias, same manifest)
   - `GET /hls?token=<tok>`
   - `GET /stream?token=<tok>&track=v|a`
   - `GET /captions?token=<tok>&idx=<n>`
